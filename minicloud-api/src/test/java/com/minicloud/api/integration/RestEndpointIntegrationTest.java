@@ -23,8 +23,6 @@ import static org.junit.jupiter.api.Assertions.*;
  * Validates that all cloud service endpoints remain functional after web service mode transformation
  * 
  * Tests EC2, S3, Lambda, RDS, IAM, billing, audit, and monitoring endpoints
- * 
- * **Validates: Requirements 6.1, 6.2, 6.3, 6.4, 6.5, 6.6, 6.7, 6.8, 6.9**
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @TestPropertySource(properties = {
@@ -102,7 +100,6 @@ class RestEndpointIntegrationTest {
 
     /**
      * Test EC2 endpoints (launch, terminate, list instances)
-     * Validates: Requirement 6.1
      */
     @Test
     void testEc2Endpoints() {
@@ -117,7 +114,6 @@ class RestEndpointIntegrationTest {
 
     /**
      * Test S3 endpoints (create bucket, upload, download, delete)
-     * Validates: Requirement 6.2
      */
     @Test
     void testS3Endpoints() {
@@ -132,7 +128,6 @@ class RestEndpointIntegrationTest {
 
     /**
      * Test Lambda endpoints (create, invoke, list, delete)
-     * Validates: Requirement 6.3
      */
     @Test
     void testLambdaEndpoints() {
@@ -147,7 +142,6 @@ class RestEndpointIntegrationTest {
 
     /**
      * Test RDS endpoints (create, list, delete)
-     * Validates: Requirement 6.4
      */
     @Test
     void testRdsEndpoints() {
@@ -162,7 +156,6 @@ class RestEndpointIntegrationTest {
 
     /**
      * Test IAM endpoints (create users, policies, access keys)
-     * Validates: Requirement 6.5
      */
     @Test
     void testIamEndpoints() {
@@ -191,7 +184,6 @@ class RestEndpointIntegrationTest {
 
     /**
      * Test billing endpoints (view costs, invoices)
-     * Validates: Requirement 6.6
      */
     @Test
     void testBillingEndpoints() {
@@ -206,7 +198,6 @@ class RestEndpointIntegrationTest {
 
     /**
      * Test audit endpoints (view audit trail)
-     * Validates: Requirement 6.7
      */
     @Test
     void testAuditEndpoints() {
@@ -221,7 +212,6 @@ class RestEndpointIntegrationTest {
 
     /**
      * Test monitoring endpoints (CloudWatch metrics, alarms)
-     * Validates: Requirement 6.8, 6.9
      */
     @Test
     void testMonitoringEndpoints() {

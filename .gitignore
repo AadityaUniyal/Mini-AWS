@@ -1,75 +1,37 @@
-# ── Maven build output ────────────────────────────────────────
+# Maven build output
 target/
 *.class
 *.jar
 !.mvn/wrapper/maven-wrapper.jar
 *.war
-*.ear
 
-# ── Code Coverage & Reports ───────────────────────────────────
-jacoco.exec
-*.exec
-target/site/jacoco/
-.coverage
-htmlcov/
-
-# ── Runtime data (never commit) ───────────────────────────────
+# Runtime data: database, uploaded objects, generated keys, logs
 minicloud-data/
-**/minicloud-data/**
-!minicloud-api/minicloud-data/**/.gitkeep
 *.mv.db
 *.trace.db
 *.lock.db
-test-storage/
-test-lambda-tmp/
-
-# ── Logs ──────────────────────────────────────────────────────
 *.log
-/logs/
-**/logs/
 
-# ── IDEs & Tooling ────────────────────────────────────────────
+# IDE and editor folders
 .idea/
 *.iml
 .vscode/
 .classpath
 .project
 .settings/
-*.swp
-*.swo
 .history/
-
-# ── AI Agents & Temporary Artifacts ───────────────────────────
-.gemini/
-.antigravity/
 .claude/
-.copilot/
-scratch/
+*.swp
 *.tmp
 *.bak
 
-# ── OS junk ───────────────────────────────────────────────────
+# OS files
 .DS_Store
 Thumbs.db
 desktop.ini
-ehthumbs.db
 
-# ── Spring Boot devtools restart file ─────────────────────────
-.reloadtrigger
-
-# ── Local config overrides ────────────────────────────────────
-/config/
+# Local configuration that may hold secrets
 application-local.properties
 application-local.yml
 .env
 .env.local
-
-# ── Python / CLI ──────────────────────────────────────────────
-__pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
-.pytest_cache/
-.venv/
-venv/
-ENV/

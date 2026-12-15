@@ -1,166 +1,139 @@
-# 🏛️ MiniCloud: Architecture & Engineering Deep-Dive
+# MiniCloud architecture
 
-MiniCloud is engineered as a high-performance **Modular Monolith** in Java 17 using **Spring Boot 3.2.5** and **FlatLaf Swing**. This document details the architectural paradigms, internal subsystems, thread model, data pipeline, and security mechanisms that enable accurate, local AWS emulation.
+This document walks through how MiniCloud is put together, one subsystem at a time. The
+[README](../README.md) covers how to run it; the [ADRs](adr/) explain why the main design choices were made.
 
----
+## The big picture
 
-## 📐 Architectural Design Principles
-
-1. **Modular Monolith Topology**: All AWS services (Compute, Storage, Messaging, Serverless, IAM, Network, Telemetry) are modeled as decoupled domains with clean interfaces, compiled into a single executable artifact (`minicloud-api-1.0.0.jar`).
-2. **Dual-Mode Startup (Headless / Desktop)**:
-   - **`DESKTOP` Mode**: Initializes an embedded Tomcat REST server alongside a Pure Java Swing management dashboard styled with FlatLaf Dark.
-   - **`WEB` Mode**: Runs headless for containerized production deployments, CLI automation, and CI pipelines.
-3. **Resilient Sandboxing & Fallbacks**:
-   - Compute and Lambda runtimes prefer **Docker Alpine sandboxing** when the Docker daemon is responsive.
-   - If Docker is unavailable, the platform seamlessly falls back to isolated host subprocesses (`ProcessBuilder`), ensuring 100% functionality on any developer machine.
-4. **Pluggable Persistence**:
-   - Zero-configuration local mode uses file-based **H2 Database** (`minicloud-data/db/miniclouddb`).
-   - Enterprise mode supports cloud-native **PostgreSQL** via profile activation (`--spring.profiles.active=postgres`).
-   - Automated schema versioning and real-time database views are managed via **Flyway** (`V1`, `V2`, `V3`).
-
----
-
-## 🔍 Subsystem Deep-Dive
+MiniCloud is one Spring Boot 3.2 application (Java 17) split into packages, one per AWS-like service. Every
+package follows the same shape:
 
 ```
-+---------------------------------------------------------------------------------------+
-|                                    MiniCloud Subsystems                               |
-|                                                                                       |
-|  +------------------------+  +------------------------+  +-------------------------+  |
-|  |     IAM & Security     |  |    Compute Engine      |  |     Storage Engine      |  |
-|  | * JWT (JJWT 0.12.x)    |  | * State Machine        |  | * Local File Storage    |  |
-|  | * PolicyEvaluator      |  | * Docker / Subprocess  |  | * ETag MD5 Hasher       |  |
-|  | * CloudTrail Recorder  |  | * Auto-Healing Loop    |  | * S3TriggerDispatcher   |  |
-|  +------------------------+  +------------------------+  +-------------------------+  |
-|                                                                                       |
-|  +------------------------+  +------------------------+  +-------------------------+  |
-|  |    Lambda Serverless   |  |   Messaging Subsystem  |  |   Network & Security    |  |
-|  | * Polyglot Runners    |  | * SQS (FIFO / DLQ)     |  | * CIDR IP Allocator     |  |
-|  | * S3 Event Trigger     |  | * Lock-Free RingBuffer |  | * Stateful Sec Groups   |  |
-|  | * WS Log Broadcast     |  | * SNS Topic Fan-out    |  | * Stateless NACLs       |  |
-|  +------------------------+  +------------------------+  +-------------------------+  |
-|                                                                                       |
-|  +------------------------+  +------------------------+  +-------------------------+  |
-|  |   Telemetry & Advisor  |  |   AWS Wire Adapter     |  |   Database (RDS)        |  |
-|  | * OSHI Hardware Probes |  | * S3 REST XML Protocol |  | * Managed Instances     |  |
-|  | * Rightsizing Advisor  |  | * SigV4 Authenticator  |  | * Automated Backups     |  |
-|  | * CloudWatch Alarms    |  | * RFC 7233 Range Stream|  | * Storage Quota Engine  |  |
-|  +------------------------+  +------------------------+  +-------------------------+  |
-+---------------------------------------------------------------------------------------+
+controller  →  service  →  repository (Spring Data JPA)  →  H2 or PostgreSQL
+ (REST/JSON)   (rules,       (entities in domain/)
+               state, I/O)
 ```
 
----
+Services call each other directly, or publish Spring application events when the caller should not wait
+(for example, an S3 upload publishes an event that the Lambda trigger dispatcher handles in the background).
 
-### 1. Identity & Access Management (IAM) Engine
-- **Account Hierarchy**: Every tenant has a 12-digit AWS Account ID. The account owner is the `Root User`. Sub-users are `IAM Users`.
-- **AWS Policy Evaluator**:
-  - Accepts standard AWS JSON policy documents containing `Statement` arrays with `Effect` (`Allow`/`Deny`), `Action` (e.g., `s3:GetObject`, `ec2:*`), and `Resource` ARNs (e.g., `arn:aws:s3:::my-bucket/*`).
-  - Implements **Explicit Deny Precedence**: If any policy denies an action, access is rejected even if another policy allows it.
-  - Supports context variable expansion such as `${aws:username}` and `${aws:PrincipalAccount}`.
-- **CloudTrail Audit Recorder**: Every authenticated API request logs an immutable event (`audit_events` table) recording timestamp, user ID, client IP, action, resource ARN, and request parameters.
+The same process can also open a Swing desktop console (`--mode=DESKTOP`). The console is just another
+client: it logs in and calls the REST API over HTTP like the CLI does.
 
----
+## Request path and security
 
-### 2. Compute Engine (EC2 & Auto Scaling)
-- **Lifecycle State Machine**: Transitions instances across `PENDING ➔ RUNNING ➔ STOPPING ➔ STOPPED ➔ TERMINATED` with strict validation matrices.
-- **Process Sandbox**:
-  - Instances run with CPU and memory quotas.
-  - Commands sent via instance console are executed inside isolated Docker containers or sandboxed subprocesses with command sanitization preventing host escape.
-- **Auto Scaling & Chaos Self-Healing**:
-  - Background scheduler (`eval-interval-ms=60000`) continuously queries target groups and compute instance health.
-  - When an instance is terminated unexpectedly or via Chaos Engineering (`/api/v1/chaos/terminate-random-instance`), the loop detects the capacity deficit and launches a replacement instance automatically.
+Every HTTP request passes through these filters, in order:
 
----
+1. **`CorrelationIdFilter`** gives the request an id that appears in every log line it causes.
+2. **`RateLimitFilter`** keeps one token bucket per client IP (120 API calls, 15 logins per minute by
+   default). `X-Forwarded-For` is only believed when the direct caller is a configured trusted proxy.
+3. **`JwtFilter`** authenticates the caller:
+   - `Authorization: Bearer <jwt>`: the token is checked with the server's HMAC key
+     (`auth/JwtUtil`).
+   - `Authorization: AWS4-HMAC-SHA256 ...`: an AWS Signature V4 request (`auth/SigV4Verifier`). The server
+     looks up the access key, decrypts its stored secret (`auth/SecretCipher`, AES-256-GCM), rebuilds the
+     canonical request, and compares signatures in constant time. The signed `host` header and a 15-minute
+     clock window are required.
+4. **Spring Security** then requires a login for everything except login, health, Swagger and public website
+   hosting, and `@PreAuthorize` checks roles on admin-only endpoints. Failures return JSON (or S3-style XML
+   under `/s3`) with `401` for "not logged in" and `403` for "not allowed".
 
-### 3. Storage Engine (S3) & Event Trigger Dispatcher
-- **Storage Structure**:
-  - Buckets are created as subdirectories under `minicloud-data/storage/<account-id>/<bucket-name>/`.
-  - Object metadata, content types, ETags (MD5 checksums), and size bytes are persisted in relational storage while byte payloads are stored on disk.
-- **Zero-Copy RFC 7233 Byte-Range Streaming**:
-  - Slices file channels directly over disk descriptors without loading full files into JVM memory, returning HTTP 206 `PARTIAL_CONTENT` with `Content-Range`.
-- **S3-to-Lambda Event Dispatcher**:
-  - Triggers are registered in `s3_lambda_triggers` table mapping a source bucket and event type (`OBJECT_CREATED`, `OBJECT_DELETED`) to a target Lambda function.
-  - Dispatches standard AWS S3 event schema asynchronously via `TaskExecutor`.
+Every lookup of another object (bucket, instance, function, user, key) ends in
+`SecurityUtils.validateAccountOwnership`, which rejects any caller from a different account with `403`.
+Root and `ADMIN` mean "administrator of this account"; they give no access to other accounts.
 
----
+Keys and the first admin password are created on first start by `auth/ServerSecrets` and kept in
+`minicloud-data/secrets/`, so no secret is written in the source code.
 
-### 4. Distributed Messaging Engine (SQS, SNS & RingBuffer)
-- **SQS Emulation**:
-  - In-memory standard and FIFO queues with visibility timeouts, 5-minute deduplication windows, and Dead Letter Queue (DLQ) redrive policies.
-- **Lock-Free Circular RingBuffer**:
-  - Power-of-two capacity with bitwise modulo `(seq & mask)` and atomic CAS cursors (`AtomicLong`).
-  - Benchmarked at **>1.47 million msgs/sec** concurrent MPMC throughput on standard laptop hardware with zero lock contention.
-- **SNS Topic Pub/Sub**:
-  - Topic fan-out to SQS queues, webhooks, and Lambda functions.
+## Subsystems
 
----
+### IAM (`iam/`)
+- Every tenant has a 12-digit account id. The first user of an account is its root user; others are IAM users.
+- `PolicyEvaluator` reads AWS-style JSON policies (`Effect`, `Action`, `Resource`, with wildcards). An
+  explicit `Deny` always wins over an `Allow`.
+- Access keys: the id is public, the secret is shown once, then stored both as a BCrypt hash and encrypted
+  (so signatures can be verified).
+- Important actions are written to the audit log (`monitoring_audit_logs`) by `audit/AuditService`.
 
-### 5. Serverless Execution Engine (AWS Lambda)
-- **Polyglot Runtime Support**: Python (`python3.9`, `python3.11`), Node.js (`nodejs18.x`, `nodejs20.x`), Java (`java17`), Bash (`provided.al2`).
-- **Execution Isolation**: Runs in ephemeral Docker containers or isolated temporary host directories (`minicloud-data/lambda-tmp/`).
-- **WebSocket Streaming**: Real-time stdout/stderr log broadcast to `/topic/lambda-logs/{functionName}`.
+### EC2 (`compute/`)
+- `InstanceStateMachine` allows only valid moves between `PENDING`, `RUNNING`, `STOPPING`, `STOPPED` and
+  `TERMINATED`; anything else is rejected ([ADR-002](adr/ADR-002-instance-state-machine.md)).
+- `RuntimeFactory` picks where an instance runs. With `minicloud.execution.mode=AUTO` (the default) it uses
+  Docker (`alpine` containers) if `docker info` succeeds, otherwise a local process. `LOCAL`, `DOCKER` and
+  `MOCK` force one choice.
+- Commands sent to an instance go through `CommandSanitizer` first.
+- `SecurityGroupController` manages security groups and their rules.
 
----
+### Storage / S3 (`storage/`, `aws/`)
+- Objects are files under `minicloud-data/storage/`; bucket and object metadata (size, ETag, content type)
+  live in `s3_buckets` and `storage_objects`. Every path is checked to stay inside the storage root.
+- Downloads with a `Range` header return `206 Partial Content`. The file is streamed through a bounded
+  `InputStream`, so memory use does not grow with file size
+  ([ADR-004](adr/ADR-004-byte-range-streaming.md)).
+- `AwsS3WireController` maps the path-style S3 XML API (`/s3/{bucket}/{key}`) onto the same storage service.
+- `WebsiteController` serves a bucket as a static website under `/site/`.
 
-### 6. FinOps Telemetry & Rightsizing Advisor
-- **Hardware Telemetry (OSHI)**: Samples CPU, RAM, Disk I/O, and Thread counts every 60 seconds into `system_metrics`.
-- **Rightsizing Algorithm**: Flags instances with <10% average CPU usage as `DOWNSIZE` and calculates exact dollar savings.
-- **CUR Exporter**: Exports Cost & Usage Reports in standard CSV and JSON formats (`GET /api/v1/billing/export`).
+### Lambda (`lambda/`)
+- A function's code is a file in a bucket. `LambdaExecutionService` copies it to a temporary folder and runs
+  it with the matching runtime: `PythonLambdaRuntime`, `NodeLambdaRuntime`, `JavaLambdaRuntime` or
+  `DockerLambdaRuntime`. An unknown runtime name currently falls back to Python.
+- The invocation succeeds only if the process exits with code `0`; stdout, stderr, duration and status are
+  saved in `lambda_invocation_logs`.
+- `s3_lambda_triggers` links a bucket event (`OBJECT_CREATED`, `OBJECT_DELETED`) to a function. On upload,
+  an AWS-style S3 event JSON is built and the function is invoked asynchronously as a background task.
 
----
+### RDS (`rds/`)
+- Creating a database instance starts a real H2 TCP server on its own port, so you can connect to it with
+  any JDBC client (`jdbc:h2:tcp://localhost:<port>/<db>`).
 
-## 🗄️ Database Schema & Flyway Migrations
+### Networking (`route/`)
+- VPCs and subnets (`vpc_networks`, `vpc_subnets`) with CIDR address allocation (`VpcAddressAllocator`,
+  `CidrMatcher`), network ACLs, Route 53 style hosted zones and records.
+- `ProxyService` forwards requests to registered targets and health-checks them every 30 seconds.
 
-MiniCloud migrations are located in `minicloud-api/src/main/resources/db/migration/` and automatically execute upon startup:
+### Messaging (`messaging/`)
+- `SqsService`: standard and FIFO queues in memory, visibility timeouts (checked every second),
+  deduplication and dead-letter queues.
+- `LockFreeRingBufferQueue`: a bounded multi-producer, multi-consumer queue that uses `AtomicLong`
+  cursors and compare-and-swap instead of locks ([ADR-003](adr/ADR-003-lock-free-ring-buffer.md)).
+- `SnsService`: topics that fan out to queues, webhooks and functions.
 
-```
-db/migration/
-├── V1__initial_schema.sql             ← Core entities (IAM, EC2, S3, RDS, Lambda, VPC, Billing)
-├── V2__nullable_audit_user_id.sql     ← Extended audit flexibility for unauthenticated probes
-└── V3__enhanced_realtime_features.sql ← Real-time metrics, live user sessions, and S3 triggers
-```
+### Monitoring (`monitoring/`, `websocket/`)
+- Host metrics are read with OSHI and saved every 60 seconds (`system_metrics`); `/api/v1/monitoring`
+  returns live JVM and host numbers.
+- `AlarmEvaluator` checks alarms every 30 seconds; `AutoScalingService` replaces missing instances
+  (interval `minicloud.autoscaling.eval-interval-ms`, default 60 seconds).
+- Two WebSocket feeds: `/ws-events/tasks` (background task progress, filtered to the user's account) and
+  `/ws-events/metrics`.
 
-### Core Relational Schema
+### Billing (`billing/`) and benchmarks (`benchmark/`)
+- `BillingService` prices running resources every minute from an instance-type price table and produces
+  summaries, rightsizing advice (instances under 10% average CPU) and CSV/JSON exports.
+- `PlatformBenchmark` times real operations on the running server (JWT, SigV4, AES-GCM, queue, disk) and
+  reports throughput and latency percentiles. Only one benchmark runs at a time.
 
-| Domain | Table | Key Fields | Description |
-|---|---|---|---|
-| **Identity** | `iam_users` | `id`, `username`, `account_id`, `role`, `enabled` | User accounts and credentials |
-| **Identity** | `user_sessions` | `session_token`, `login_time`, `last_activity`, `is_active` | Interactive sessions |
-| **Identity** | `iam_policies` | `name`, `document`, `managed` | AWS JSON policy definitions |
-| **Compute** | `compute_instances`| `instance_id`, `state`, `instance_type`, `private_ip`, `cpu_usage`| Virtual machine state |
-| **Storage** | `iam_buckets` | `name`, `account_id`, `total_size_bytes`, `object_count` | S3 bucket metadata |
-| **Storage** | `storage_objects` | `bucket_id`, `object_key`, `size_bytes`, `etag`, `content_type`| S3 object metadata |
-| **Serverless**| `lambda_functions` | `name`, `runtime`, `handler`, `timeout_seconds`, `memory_mb` | Function definitions |
-| **Serverless**| `s3_lambda_triggers`| `bucket_name`, `function_name`, `event_type` | Event routing rules |
-| **Database** | `rds_instances` | `instance_identifier`, `engine`, `status`, `endpoint` | Managed databases |
-| **Network** | `vpcs`, `subnets` | `cidr_block`, `vpc_id`, `state`, `route_table_id` | Software-defined network |
-| **Audit** | `audit_events` | `timestamp`, `principal`, `service`, `action`, `resource_arn` | CloudTrail audit ledger |
-| **Billing** | `billing_records` | `account_id`, `service`, `amount`, `period_start`, `period_end`| Cost records |
+## Background work
 
----
+| What | How | Default |
+|---|---|---|
+| Long API operations (launch, invoke, trigger) | `@Async` tasks, progress in `background_tasks` | pool of 4–8 threads |
+| Scheduled loops (metrics, billing, alarms, scaling, queue timeouts) | `@Scheduled` | 2 scheduler threads |
+| Database connections | HikariCP | at most 5 |
+| Cached lookups | Caffeine | 500 entries, 5 minutes |
 
-## 🗄️ Concurrency & Resource Model
+On shutdown Spring waits up to 15 seconds for running work to finish.
 
-```
-+-------------------------------------------------------------------+
-|                        Concurrency Architecture                   |
-|                                                                   |
-|   [ Inbound HTTP / WS Requests ]                                  |
-|                 |                                                 |
-|                 v                                                 |
-|   [ Spring Thread Pool: Core 4, Max 8, Queue 50 ]                 |
-|                 |                                                 |
-|        +--------+--------+                                        |
-|        v                 v                                        |
-|  [ JPA / HikariCP ]  [ Async TaskExecutor ]  [ Scheduled Tasks ]  |
-|  (Max 5, Min 2)      (Lambda Dispatch)       (Metric Sampling)    |
-|        |                 |                          |             |
-|        +-----------------+--------------------------+             |
-|                          v                                        |
-|           [ H2 Database / PostgreSQL Engine ]                     |
-+-------------------------------------------------------------------+
-```
+## Database and migrations
 
-- **HikariCP Connection Pool**: Configured with 5 connections maximum for optimized laptop footprint (<250MB heap RAM).
-- **Caffeine L2 Cache**: High-performance in-memory cache for policy resolution and IAM lookups (500 max entries, 300s TTL).
-- **Graceful Shutdown**: Lifecycle timeout ensures executing Lambda tasks and database transactions flush cleanly before termination.
+Flyway creates and upgrades the schema at startup from `minicloud-api/src/main/resources/db/migration/`;
+Hibernate runs in `validate` mode, so the entities and the migrations must agree.
+
+| Migration | What it does |
+|---|---|
+| `V1__initial_schema.sql` | Core tables: IAM, compute, storage, Lambda, RDS, VPC, billing |
+| `V2__…`, `V3__…` | Empty (`SELECT 1`): their changes were folded into V1. The files stay so databases that already applied them still pass Flyway validation |
+| `V4__align_schema_with_entities.sql` | Brings the tables in line with the JPA entities |
+| `V5__encrypted_access_key_secrets.sql` | Stores access-key secrets encrypted for SigV4 checks |
+
+The default database is an H2 file (`minicloud-data/db/`). The `postgres` profile
+(`application-postgres.properties`) switches to PostgreSQL with the same migrations.

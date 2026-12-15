@@ -37,7 +37,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import com.minicloud.api.MiniCloudApiApplication;
 
 /**
- * Integration test suite for Milestone 4 (R4) - Chaos Engineering & Self-Healing Resilience.
+ * Integration tests for Chaos Engineering & Self-Healing Resilience.
  *
  * Verifies:
  * 1. Chaos injection endpoint POST /api/v1/chaos/terminate-random-instance.

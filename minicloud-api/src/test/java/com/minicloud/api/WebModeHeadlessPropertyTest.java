@@ -14,8 +14,6 @@ import static org.quicktheories.generators.SourceDSL.*;
 /**
  * Property-based test for web mode headless property configuration.
  * 
- * **Validates: Requirements 1.2**
- * 
  * This test verifies that when the application starts in WEB mode, the 
  * java.awt.headless system property is set to "true" before the Spring 
  * application context is initialized.
@@ -41,13 +39,11 @@ class WebModeHeadlessPropertyTest {
     }
     
     /**
-     * Property 1: Web mode sets headless property
+     * Web mode sets headless property
      * 
      * For any application startup in web service mode, the system property 
      * java.awt.headless should be set to "true" before the Spring application 
      * context is initialized.
-     * 
-     * **Validates: Requirements 1.2**
      */
     @Test
     @Tag("production-web-service-mode-property-1")

@@ -12,8 +12,6 @@ import static org.quicktheories.generators.SourceDSL.*;
 /**
  * Property-based test for SwingLauncher invocation behavior.
  * 
- * **Validates: Requirements 1.1**
- * 
  * This test verifies that when the application starts in WEB mode, the 
  * SwingLauncher.launch() method is never invoked, ensuring that GUI 
  * components are not started in web service mode.
@@ -21,13 +19,11 @@ import static org.quicktheories.generators.SourceDSL.*;
 class SwingLauncherInvocationPropertyTest {
     
     /**
-     * Property 2: Web mode does not invoke SwingLauncher
+     * Web mode does not invoke SwingLauncher
      * 
      * For any application startup in web service mode, the SwingLauncher.launch() 
      * method should never be invoked. This ensures that the GUI components are 
      * not started in web service mode.
-     * 
-     * **Validates: Requirements 1.1**
      */
     @Test
     @Tag("production-web-service-mode-property-2")

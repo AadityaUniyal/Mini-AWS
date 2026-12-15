@@ -33,7 +33,7 @@ import static org.assertj.core.api.Assertions.within;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Integration test suite for Milestone 3 (R3): Telemetry-Driven Cost & Rightsizing Advisor.
+ * Integration tests for Telemetry-Driven Cost & Rightsizing Advisor.
  *
  * Verifies:
  * 1. Rolling average CPU telemetry analysis (<10% threshold).

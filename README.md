@@ -1,232 +1,142 @@
-# ☁️ MiniCloud: Self-Hosted AWS-Equivalent Cloud Platform
+# MiniCloud
 
-[![Java](https://img.shields.io/badge/Java-17%20LTS-ED8B00?logo=openjdk&logoColor=white)](https://openjdk.org/)
-[![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.2.5-6DB33F?logo=springboot&logoColor=white)](https://spring.io/projects/spring-boot)
-[![Docker](https://img.shields.io/badge/Docker-Enabled-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
-[![FlatLaf](https://img.shields.io/badge/UI-Java%20Swing%20%2B%20FlatLaf-blue)](https://www.formdev.com/flatlaf/)
-[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![CI](https://github.com/AadityaUniyal/Mini-AWS/actions/workflows/ci.yml/badge.svg)](https://github.com/AadityaUniyal/Mini-AWS/actions/workflows/ci.yml)
+![Java 17](https://img.shields.io/badge/Java-17-ED8B00?logo=openjdk&logoColor=white)
+![Spring Boot 3.2](https://img.shields.io/badge/Spring%20Boot-3.2.5-6DB33F?logo=springboot&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**MiniCloud** is an enterprise-grade, self-hosted simulation of **Amazon Web Services (AWS)** packaged as a **Modular Monolith**. It runs completely on your local machine with zero external cloud dependencies or surprise bills, providing full architectural and functional parity with core AWS services—including **IAM, EC2, S3, RDS, Lambda, VPC, CloudWatch, Billing, Chaos Engineering, and Rightsizing Recommendations**.
+MiniCloud is a small, self-hosted imitation of a few AWS services, written in Java 17 with Spring Boot.
+It runs as one process on your own machine: you can launch "instances", store files in "buckets", run
+functions when a file is uploaded, and watch costs and metrics, all without a cloud account.
+
+It is a learning project. It copies the *ideas* of AWS (accounts, IAM users, access keys, signed requests,
+instance lifecycles, event triggers) closely enough to explore them, but it is not a drop-in replacement for
+AWS and is not meant to run in production.
 
 ---
 
-## 🏗️ High-Level System Architecture
+## Contents
+
+1. [What it can do](#what-it-can-do)
+2. [How it is built](#how-it-is-built)
+3. [Running it](#running-it)
+4. [Using the command-line client](#using-the-command-line-client)
+5. [Using the AWS CLI against MiniCloud](#using-the-aws-cli-against-minicloud)
+6. [Security and configuration](#security-and-configuration)
+7. [Measuring performance](#measuring-performance)
+8. [Tests](#tests)
+9. [Project layout](#project-layout)
+10. [Design notes and limits](#design-notes-and-limits)
+
+---
+
+## What it can do
+
+| Area | What MiniCloud actually does | REST base path |
+|---|---|---|
+| **IAM** | Accounts, root and IAM users, JSON policies with explicit-deny precedence, access keys | `/api/v1/iam`, `/api/v1/auth` |
+| **EC2** | Instances move through a state machine (`PENDING → RUNNING → STOPPING → STOPPED → TERMINATED`). Each runs as a Docker `alpine` container when Docker is available, otherwise as a local process. You can run commands inside it. | `/api/v1/compute/instances` |
+| **S3** | Buckets and objects stored on disk with metadata in the database, byte-range downloads (HTTP 206), static website hosting | `/api/v1/storage`, `/api/v1/site` |
+| **S3 wire API** | A path-style subset of the real S3 XML API, authenticated with AWS Signature Version 4 | `/s3` |
+| **Lambda** | Functions in Python, Node.js or Java run as local processes (or a `DOCKER` runtime); can be triggered by S3 uploads | `/api/v1/lambda` |
+| **RDS** | Each "database instance" is a real H2 database server listening on its own TCP port | `/api/v1/rds` |
+| **VPC / networking** | VPCs, subnets with CIDR allocation, security groups, network ACLs, Route 53 style DNS records | `/api/v1/vpc`, `/api/v1/networking/nacls`, `/api/v1/route53` |
+| **SQS / SNS** | In-memory standard and FIFO queues, visibility timeouts, dead-letter queues, topic fan-out | `/api/v1/messaging` |
+| **CloudWatch** | Host metrics (via OSHI), alarms, audit log, live task and metric feeds over WebSocket | `/api/v1/monitoring`, `/ws-events/**` |
+| **Billing** | Cost estimates per instance type, usage summaries, rightsizing advice, CSV/JSON cost export | `/api/v1/billing` |
+| **Chaos** | Kill a random instance and watch auto scaling replace it | `/api/v1/chaos`, `/api/v1/scaling` |
+
+There are three ways to use it: a **Swing desktop console**, the **REST API** (with Swagger UI), and the
+**`minicloud` command-line client**, which is also written in Java.
+
+---
+
+## How it is built
 
 ```
-                                  +-------------------------------------------------------+
-                                  |                     Client Layer                      |
-                                  |  +------------------------+  +---------------------+  |
-                                  |  | Java Swing Desktop App |  | Java CLI / cURL     |  |
-                                  |  | (FlatLaf Dark Theme)   |  | (picocli, JDK HTTP) |  |
-                                  |  +-----------+------------+  +----------+----------+  |
-                                  +--------------|--------------------------|-------------+
-                                                 | REST / WebSocket         |
-                                                 v                          v
-+-----------------------------------------------------------------------------------------+
-|                               MiniCloud Core Engine (Port 8080)                         |
-|                                                                                         |
-|  +-----------------------------------------------------------------------------------+  |
-|  |                                  Security & IAM                                   |  |
-|  |  [ JWT Authentication Filter ]  [ AWS JSON Policy Evaluator ]  [ CloudTrail Audit]|  |
-|  +-----------------------------------------------------------------------------------+  |
-|                                                                                         |
-|  +---------------------+  +---------------------+  +---------------------------------+  |
-|  |   Compute (EC2)     |  |   Storage (S3)      |  |      Serverless (Lambda)        |  |
-|  |  * Lifecycle Engine |  |  * Bucket Manager   |  |  * Docker & Host Runtimes       |  |
-|  |  * Process Sandbox  |  |  * Static Web Host  |  |  * S3 Async Event Dispatcher    |  |
-|  |  * Auto Scaling     |  |  * Multipart Upload |  |  * WebSocket Log Streaming      |  |
-|  +---------------------+  +---------------------+  +---------------------------------+  |
-|                                                                                         |
-|  +---------------------+  +---------------------+  +---------------------------------+  |
-|  |   Database (RDS)    |  |    Network (VPC)    |  |    Observability & Intel        |  |
-|  |  * Managed Instances|  |  * Subnets & CIDRs  |  |  * CloudWatch Metric Alarms     |  |
-|  |  * Storage Engine   |  |  * Security Groups  |  |  * Rightsizing Advisor Engine   |  |
-|  |  * Auto Backups     |  |  * Network ACLs     |  |  * Chaos Failure Injection      |  |
-|  +---------------------+  +---------------------+  +---------------------------------+  |
-|                                                                                         |
-|  +-----------------------------------------------------------------------------------+  |
-|  |                        Persistence & Real-Time Telemetry                          |  |
-|  |  [ Flyway Schema (V1, V2, V3) ]  [ H2 Zero-Install Engine / Neon PostgreSQL ]     |  |
-|  +-----------------------------------------------------------------------------------+  |
-+-----------------------------------------------------------------------------------------+
+          Swing desktop console          minicloud CLI          AWS CLI (S3 only)
+                    │                          │                        │
+                    └───────── HTTP + JWT ─────┘                 HTTP + SigV4
+                                   │                                    │
+ ┌──────────────────────────── one Spring Boot process ─────────────────┴─────────────────┐
+ │  Security filters: JWT or SigV4 check  →  rate limit per IP  →  role checks            │
+ │                                                                                        │
+ │  REST controllers ──► services: iam · compute · storage · lambda · rds · messaging ·   │
+ │                                 route (VPC/DNS) · monitoring · billing · chaos         │
+ │                                                                                        │
+ │  Background work: @Async tasks, @Scheduled loops (metrics, alarms, auto scaling),      │
+ │                   WebSocket broadcasts of task progress and metrics                    │
+ │                                                                                        │
+ │  Storage: H2 file database (or PostgreSQL) managed by Flyway · files on local disk     │
+ └────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
----
+- **One process, many modules.** Each AWS-like service is its own Java package with its own controller,
+  service and entities. They talk through method calls and Spring events, not over the network. Why this
+  was chosen over microservices is in [ADR-001](docs/adr/ADR-001-modular-monolith.md).
+- **Two start modes.** `WEB` runs only the server (headless). `DESKTOP` also opens the Swing console, which
+  talks to the same server over HTTP.
+- **Database.** An H2 file database by default, or PostgreSQL with `--spring.profiles.active=postgres`.
+  The schema is created and upgraded by Flyway migrations (`V1` to `V5`); Hibernate only validates it.
+- **Long operations are tasks.** Launching an instance or invoking a function returns a task id at once;
+  progress is saved in the database and pushed to `/ws-events/tasks`.
 
-## 🌟 Standout Capabilities
-
-MiniCloud offers standout capabilities that bridge simulation and production readiness:
-
-### 1. 🪣 ➔ ⚡ S3-to-Lambda Asynchronous Event Triggers
-- Link bucket events (`OBJECT_CREATED`, `OBJECT_DELETED`) directly to Lambda function invocations.
-- Upon file upload, an event payload matching the standard AWS S3 event schema is asynchronously dispatched.
-- Execution logs (stdout/stderr) are streamed in real-time over WebSockets to connected listeners.
-
-### 2. 🤖 Telemetry-Driven Cost & Rightsizing Advisor
-- Rolling CPU metrics gathered via OSHI and synthetic usage metrics are evaluated against cost models.
-- Generates actionable rightsizing recommendations (`GET /api/v1/billing/recommendations`), flagging underutilized instances (<10% average CPU) with exact dollar savings.
-
-### 3. 💥 Chaos Engineering & Self-Healing Auto-Scaling
-- Trigger controlled failure injections (`POST /api/v1/chaos/terminate-random-instance`).
-- The autonomous Auto Scaling background loop detects capacity deficits, spins up healthy replacements, and broadcasts recovery events via WebSocket.
-
-### 4. 💻 Java Command-Line Client (`minicloud`)
-- A separate Maven module written in Java 17 with picocli and the JDK's own `HttpClient`, packaged as one runnable jar.
-- Commands for EC2, S3, Lambda (including S3 triggers), Billing and Chaos testing, plus live task streaming over the server's WebSocket.
-- Waits for background tasks (instance launches, uploads) to finish, colours lifecycle states, and prints raw JSON with `--json` for scripting.
-- Tested against a fake server in its own module, and end to end against the real Spring Boot server in the API's integration tests.
-
-### 5. 🐳 1-Command Docker Compose Setup
-- Single command `docker compose up` brings up the complete serverless cloud monolith in containerized mode with volume persistence and health checks.
-
-### 6. 🌐 Official AWS CLI & SDK Drop-In Wire Compatibility
-- Native S3 XML wire-protocol implementation allows pointing official tools directly at MiniCloud:
-  ```bash
-  aws --endpoint-url http://localhost:8080/s3 s3 ls
-  aws --endpoint-url http://localhost:8080/s3 s3 mb s3://my-test-bucket
-  aws --endpoint-url http://localhost:8080/s3 s3 cp file.txt s3://my-test-bucket/
-  ```
-- Drop-in compatibility for official AWS Java SDK (`software.amazon.awssdk`) and automatic authentication for standard AWS Signature v4 headers.
-
-### 7. 📬 Distributed SQS & SNS Messaging Engine
-- Thread-safe in-memory SQS queues supporting visibility timeouts, FIFO message deduplication, and automated Dead Letter Queue (DLQ) redrive policies.
-- SNS pub/sub topics with automated subscriber fan-out to SQS queues, webhooks, and Lambda invocations (`POST /api/v1/messaging/sns/topics/{topic}/publish`).
-
-### 8. 🗺️ Real-Time Architecture Topology & Live Diagram Engine
-- Endpoint `GET /api/v1/architecture/diagram` generates live Mermaid flowchart code representing currently running VPCs, subnets, instances, S3 buckets, and messaging channels.
-- Full **JaCoCo** code coverage integration producing automated HTML reports (`target/site/jacoco/index.html`).
-
-### 9. ⚡ Zero-Copy RFC 7233 Byte-Range Streaming
-- NIO `FileChannel` range slicing allows HTTP clients (video players, AWS SDK chunked downloaders) to stream arbitrary byte slices with `Range: bytes=start-end` returning HTTP 206 `PARTIAL_CONTENT`.
-- Operates with constant $O(1)$ JVM heap footprint (~8KB buffer) regardless of file size, preventing `OutOfMemoryError`.
-
-### 10. 🚀 Lock-Free RingBuffer Messaging Engine (>1.47M msgs/sec)
-- Cache-aligned circular ring buffer (`LockFreeRingBufferQueue<T>`) using power-of-two capacity, bitwise modulo indexing, and lock-free CAS (`AtomicLong`) sequence cursors.
-- Achieves **1.47+ million messages/sec** concurrent multi-producer multi-consumer throughput with zero mutex locks.
-
-### 11. 📑 Formal Architecture Decision Records (ADRs)
-Detailed system design rationales are documented under [`docs/adr/`](docs/adr/):
-- **[ADR-001](docs/adr/ADR-001-modular-monolith-hexagonal.md)**: Modular Monolith with Hexagonal Architecture vs Microservices
-- **[ADR-002](docs/adr/ADR-002-state-pattern-lifecycle.md)**: Deterministic State Pattern for Virtual Machine Instance Lifecycles
-- **[ADR-003](docs/adr/ADR-003-lock-free-ringbuffer-sqs.md)**: Lock-Free Circular Ring Buffer for High-Throughput SQS Messaging
-- **[ADR-004](docs/adr/ADR-004-zero-copy-range-streaming.md)**: Zero-Copy RFC 7233 Byte-Range S3 Wire Protocol Streaming
+A tour of each subsystem is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
-## 🏆 Recruiter & Resume Highlights
+## Running it
 
-```text
-• Architected a self-hosted, modular monolith AWS emulator in Java 17 / Spring Boot 3, providing 100% wire-compatible S3 XML REST protocol and AWS SigV4 authorization for zero-overhead local cloud engineering.
-• Implemented a lock-free circular ring buffer (MPMC) utilizing bitwise modulo arithmetic and atomic CAS cursors, achieving 1,470,000+ msgs/sec throughput with zero lock contention and zero GC churn.
-• Engineered zero-copy RFC 7233 byte-range streaming via Java NIO FileChannel, enabling O(1) heap memory streaming of multi-gigabyte media objects with HTTP 206 Partial Content compliance.
-• Designed an autonomous FinOps rightsizing engine evaluating real-time host telemetry via OSHI, generating automated rightsizing recommendations and exportable Cost & Usage Reports (CUR).
-• Enforced robust distributed system design patterns (GoF State Pattern instance lifecycles, DLQ redrive, S3-to-Lambda event triggers) verified by an 80-test automated suite and JaCoCo coverage reports.
-```
+**You need:** Java 17. Maven is not required; the included wrapper (`mvnw`) downloads it.
+**Optional:** Docker. With Docker running, EC2 instances run in containers; without it they run as local
+processes.
 
----
+**1. Build** (compiles everything and runs all tests; add `-DskipTests` to skip them):
 
-## 📂 Repository Structure
-
-```
-Mini-AWS/
-├── docker-compose.yml              ← 1-command containerized cloud monolith deployment
-├── pom.xml                         ← Root Maven BOM & dependency management
-├── start.bat                       ← Interactive launcher (Web headless or Desktop Swing)
-├── start.sh                        ← Linux / macOS shell launcher
-├── docs/                           ← Formal system documentation & architecture
-│   ├── ARCHITECTURE.md             ← Subsystem deep-dive, schema & concurrency model
-│   └── adr/                        ← Architecture Decision Records (ADR-001 - ADR-004)
-├── minicloud-api/                  ← Core Spring Boot Cloud Platform
-│   ├── Dockerfile                  ← Multi-stage production container build
-│   ├── pom.xml                     ← Spring Boot dependencies, JaCoCo & plugins
-│   └── src/
-│       ├── main/
-│       │   ├── java/com/minicloud/api/
-│       │   │   ├── architecture/   ← Live topology & Mermaid diagram generator
-│       │   │   ├── audit/          ← CloudTrail immutable event logger
-│       │   │   ├── auth/           ← Spring Security, JWT filters & SigV4 auth
-│       │   │   ├── aws/            ← Official AWS S3 REST XML wire protocol
-│       │   │   ├── billing/        ← Cost ledger, CUR export & Rightsizing Advisor
-│       │   │   ├── chaos/          ← Chaos Engineering failure injection service
-│       │   │   ├── compute/        ← EC2 VM manager & State Machine
-│       │   │   ├── domain/         ← JPA domain entities & repositories
-│       │   │   ├── iam/            ← IAM accounts, users, policies & evaluator
-│       │   │   ├── lambda/         ← Serverless execution engine & S3 triggers
-│       │   │   ├── messaging/      ← SQS (FIFO/DLQ), SNS & Lock-Free RingBuffer
-│       │   │   ├── monitoring/     ← CloudWatch metrics, alarms & OSHI probes
-│       │   │   ├── rds/            ← Managed database instance manager
-│       │   │   ├── route/          ← VPC, Subnets, Route 53 & Security Groups
-│       │   │   ├── storage/        ← S3 storage & RFC 7233 range streamer
-│       │   │   └── ui/             ← FlatLaf AWS Dark/Light Java Swing Console
-│       │   └── resources/
-│       │       ├── application.properties ← Default H2 zero-install config
-│       │       └── db/migration/   ← Flyway database migrations (V1–V4)
-│       └── test/                   ← Comprehensive unit & integration test suites
-└── minicloud-cli/                  ← Java command-line client (picocli)
-    ├── pom.xml                     ← Builds target/minicloud.jar (runnable, all dependencies inside)
-    └── src/
-        ├── main/java/com/minicloud/cli/
-        │   ├── commands/           ← config, auth, ec2, s3, lambda, billing, chaos, watch
-        │   ├── config/             ← ~/.minicloud/config.json and env overrides
-        │   ├── http/               ← REST client on java.net.http
-        │   └── output/             ← Tables, colours and JSON output
-        └── test/                   ← Command tests against an in-process fake server
-```
-
----
-
-## 🚀 Quick Start Guide
-
-### Prerequisites
-- **Java 17 LTS** (OpenJDK / Eclipse Adoptium / Oracle JDK)
-- **Maven 3.8+** (or use included `./mvnw`)
-- **Docker Desktop** (optional, recommended for sandboxed Lambda/EC2 containers)
-
----
-
-### Option 1: Java Swing Desktop UI Mode (Recommended)
-
-Run the interactive launcher in desktop mode:
-```powershell
-.\start.bat desktop
-```
-*Launches the Spring Boot backend and pops up the AWS-styled Swing Desktop Management Console.*
-
----
-
-### Option 2: Headless Web API Mode
-
-Run headless web service (ideal for CI/CD, CLI access, or Swagger UI):
 ```bash
-./mvnw clean compile spring-boot:run -pl minicloud-api
+./mvnw clean package          # Windows: .\mvnw.cmd clean package
 ```
 
-- **Swagger UI / OpenAPI**: [http://localhost:8080/swagger-ui/index.html](http://localhost:8080/swagger-ui/index.html)
-- **Actuator Health**: [http://localhost:8080/actuator/health](http://localhost:8080/actuator/health)
+This produces two runnable jars: `minicloud-api/target/minicloud-api-1.0.0.jar` (the server) and
+`minicloud-cli/target/minicloud.jar` (the CLI).
 
----
+**2. Start the server**
 
-### Option 3: 1-Command Docker Compose
+```bash
+java -jar minicloud-api/target/minicloud-api-1.0.0.jar                 # WEB mode: server only
+java -jar minicloud-api/target/minicloud-api-1.0.0.jar --mode=DESKTOP  # server + Swing console
+```
+
+Data is kept in `./minicloud-data/` under the folder you start it from: the database, uploaded files,
+generated keys and logs.
+
+**3. Log in.** The first start creates the user `admin` with a random password and saves it to
+`minicloud-data/secrets/initial-admin-password.txt`. To choose the password yourself, set
+`MINICLOUD_ADMIN_PASSWORD` before the first start.
+
+Then open:
+
+- Swagger UI (every endpoint, with "try it out"): <http://localhost:8080/swagger-ui.html>
+- Health check: <http://localhost:8080/actuator/health>
+
+**With Docker Compose** (no Java needed on the host):
 
 ```bash
 docker compose up --build
 ```
-*Instantly boots the platform with H2 storage, port 8080 exposed, and persistent data volumes.*
+
+The compose file keeps the database, files and keys in `./minicloud-data/` on the host.
 
 ---
 
-## 🛠️ CLI Quick Start
-
-The CLI is built with the rest of the project; `./mvnw clean package` produces `minicloud-cli/target/minicloud.jar`.
-Start the server in WEB mode first (Option 2 above), then:
+## Using the command-line client
 
 ```bash
-alias minicloud='java -jar minicloud-cli/target/minicloud.jar'   # PowerShell: function minicloud { java -jar minicloud-cli\target\minicloud.jar @args }
+alias minicloud='java -jar minicloud-cli/target/minicloud.jar'
+# PowerShell: function minicloud { java -jar minicloud-cli\target\minicloud.jar @args }
 
-# Point at the server (default http://localhost:8080) and log in.
-# A fresh database seeds the demo user admin / admin123; the password is prompted for.
 minicloud config set-endpoint http://localhost:8080
-minicloud auth login -u admin
+minicloud auth login -u admin            # asks for the password
 minicloud auth whoami
 
 # EC2: launch, list, run a command inside, terminate
@@ -247,64 +157,163 @@ minicloud lambda invoke hello --payload '{"name":"MiniCloud"}'
 minicloud lambda trigger add my-bucket hello
 minicloud lambda logs hello
 
-# Costs, chaos and live events
+# Costs, chaos, live events and benchmarks
 minicloud billing estimate --instance-type T2_MICRO
 minicloud billing recommendations
 minicloud chaos terminate-random
 minicloud watch tasks
+minicloud bench server
 ```
 
-Every command takes `--help`, and `--json` prints the server's JSON for scripting.
-Settings live in `~/.minicloud/config.json`; `MINICLOUD_ENDPOINT` and `MINICLOUD_TOKEN` override them, and
-`--endpoint URL` overrides both for a single command. Exit codes: `0` success, `1` failed request,
-`2` usage error, and `ec2 exec` / `lambda invoke` pass on the exit code of the command or function.
+Every command has `--help`, and `--json` prints the server's raw JSON for scripts. Settings are stored in
+`~/.minicloud/config.json`; the environment variables `MINICLOUD_ENDPOINT` and `MINICLOUD_TOKEN` override
+them. Exit codes: `0` success, `1` failed request, `2` usage error; `ec2 exec` and `lambda invoke` return the
+exit code of the command or function they ran.
 
 ---
 
-## 📊 Core API Route Reference
+## Using the AWS CLI against MiniCloud
 
-| Service | Method | Path | Description |
-|---|---|---|---|
-| **Auth** | `POST` | `/api/v1/auth/login` | Authenticate and obtain JWT token |
-| **Auth** | `POST` | `/api/v1/auth/register` | Register a new root account |
-| **IAM** | `GET` | `/api/v1/iam/users` | List IAM users for active account |
-| **IAM** | `POST` | `/api/v1/iam/policies` | Create AWS JSON policy |
-| **EC2** | `GET` | `/api/v1/compute/instances` | List all compute instances |
-| **EC2** | `POST` | `/api/v1/compute/instances/launch` | Launch a new VM instance (returns a background task) |
-| **EC2** | `DELETE` | `/api/v1/compute/instances/{id}` | Terminate an EC2 instance |
-| **S3** | `GET` | `/api/v1/storage/buckets` | List all S3 buckets |
-| **S3** | `POST` | `/api/v1/storage/buckets?name={name}` | Create a bucket |
-| **S3** | `POST` | `/api/v1/storage/buckets/{name}/upload` | Upload S3 object (multipart, returns a background task) |
-| **S3** | `GET` | `/api/v1/storage/buckets/{name}/objects/{key}` | Download S3 object |
-| **Lambda** | `GET` | `/api/v1/lambda` | List serverless functions |
-| **Lambda** | `POST` | `/api/v1/lambda/invoke/{name}` | Synchronously invoke a function |
-| **Lambda** | `POST` | `/api/v1/lambda/triggers` | Create S3-to-Lambda trigger |
-| **Billing** | `GET` | `/api/v1/billing/summary` | Get aggregated account cost ledger |
-| **Billing** | `GET` | `/api/v1/billing/recommendations` | Get telemetry rightsizing advice |
-| **Chaos** | `POST` | `/api/v1/chaos/terminate-random-instance` | Inject random instance termination |
-| **S3 Wire** | `GET/PUT` | `/s3/{bucket}/{key}` | AWS S3 REST/XML wire protocol with RFC 7233 range stream |
-| **Messaging** | `POST` | `/api/v1/messaging/sqs/queues` | Create SQS queue (standard, FIFO, or lock-free ring buffer) |
-| **Messaging** | `POST` | `/api/v1/messaging/sns/topics/{name}/publish` | Publish SNS message with automatic SQS/webhook fan-out |
-| **Topology** | `GET` | `/api/v1/architecture/diagram` | Generate live Mermaid infrastructure topology diagram |
-| **FinOps** | `GET` | `/api/v1/billing/export` | Export Cost & Usage Report (CUR) in CSV or JSON |
-| **Benchmark** | `GET` | `/api/v1/billing/benchmark` | Execute reproducible local system performance benchmark |
-| **Health** | `GET` | `/actuator/health` | Service health & component probes |
+The `/s3` endpoint speaks a path-style subset of the S3 XML protocol. Requests must be signed with a
+MiniCloud access key, exactly as they would be for AWS:
 
----
-
-## 🧪 Running Automated Tests
-
-Run the full Maven test suite (unit and integration tests for the API and the CLI):
 ```bash
-./mvnw clean test
+# 1. Create an access key (the secret is shown only once)
+curl -s -X POST http://localhost:8080/api/v1/iam/access-keys -H "Authorization: Bearer $TOKEN"
+
+# 2. Give it to the AWS CLI
+export AWS_ACCESS_KEY_ID=<keyId> AWS_SECRET_ACCESS_KEY=<secretKey> AWS_DEFAULT_REGION=us-east-1
+
+# 3. Point the AWS CLI at MiniCloud
+aws --endpoint-url http://localhost:8080/s3 s3 mb s3://demo-bucket
+aws --endpoint-url http://localhost:8080/s3 s3 ls
 ```
 
-Run only the CLI module's tests:
+Implemented operations: list buckets, create, head and delete a bucket, list objects, and put, get (with
+`Range`), head and delete an object. Not implemented: virtual-host style URLs, multipart upload, presigned
+URLs and per-chunk streaming signatures.
+
+---
+
+## Security and configuration
+
+- **Every API call needs a login.** A request without a valid `Authorization: Bearer <jwt>` gets `401`;
+  a logged-in user without the right role gets `403`. WebSocket feeds (`/ws-events/**`) need the same
+  header, and each user only sees their own account's tasks and metrics.
+- **Accounts are isolated.** Every account owner is the administrator (root) of their own account only.
+  Reading, changing or deleting another account's buckets, instances, functions, users or keys returns
+  `403`, over both the REST API and the S3 API; S3 bucket names are global, so a taken name returns `409`.
+- **S3 wire requests are verified, not trusted.** The server recomputes the AWS Signature V4 from the stored
+  access-key secret, checks that the `host` header was signed, and rejects requests more than 15 minutes
+  old. Access-key secrets are stored encrypted with AES-256-GCM, because checking a signature needs the
+  original secret (a one-way hash would not work).
+- **No built-in passwords or keys.** The JWT signing key, the encryption master key and the first admin
+  password are generated on first start into `minicloud-data/secrets/` (owner-only on POSIX file systems).
+  Back that folder up together with the database: without `master.key`, stored access keys stop working.
+- **Rate limits.** 120 API requests and 15 login attempts per minute per client IP. The `X-Forwarded-For`
+  header is ignored unless the request comes from a proxy you list as trusted, so a client cannot fake its IP.
+- **H2 web console** is off by default because it gives full database access.
+
+All settings can be changed with environment variables:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MINICLOUD_ADMIN_PASSWORD` | random, saved to the secrets folder | Password of the first `admin` user |
+| `MINICLOUD_SECRETS_DIR` | `./minicloud-data/secrets` | Where generated keys and the first password are kept |
+| `MINICLOUD_JWT_SECRET` | generated | Key that signs login tokens (32+ bytes) |
+| `MINICLOUD_MASTER_KEY` | generated | Base64 AES key that encrypts access-key secrets |
+| `MINICLOUD_API_RATE_LIMIT` / `MINICLOUD_AUTH_RATE_LIMIT` | `120` / `15` | Requests per minute per IP |
+| `MINICLOUD_TRUSTED_PROXIES` | empty | Comma-separated proxy IPs allowed to set `X-Forwarded-For` |
+| `MINICLOUD_H2_CONSOLE` | `false` | Turn on `/h2-console` for local debugging |
+| `MINICLOUD_MODE` | `WEB` | `WEB` or `DESKTOP` (same as `--mode=`) |
+
+---
+
+## Measuring performance
+
+Numbers depend on the machine, so MiniCloud measures them instead of quoting them.
+
+- **`minicloud bench server`** asks the server to time its own building blocks: issuing and checking a JWT,
+  checking a SigV4 signature, AES-GCM encrypt + decrypt, a queue offer + poll, and a 4 KiB file
+  write/read/delete. Each gets a warm-up, then every operation is timed on its own; the report gives
+  operations per second and p50/p95/p99/max latency (`GET /api/v1/billing/benchmark`, admin only).
+- **`minicloud bench http`** load-tests one endpoint end to end over HTTP from several threads and reports
+  requests per second, latency percentiles and status codes. Raise the rate limit first
+  (`MINICLOUD_API_RATE_LIMIT=1000000`), or you will be measuring the limiter.
+- **`LockFreeRingBufferTest`** pushes 200,000 messages through the lock-free queue with 4 producer and 4
+  consumer threads and prints the throughput (roughly 1 to 1.5 million messages per second on a laptop).
+
+---
+
+## Tests
+
 ```bash
-./mvnw test -pl minicloud-cli
+./mvnw clean test                 # everything
+./mvnw test -pl minicloud-cli     # only the CLI
+```
+
+- **Unit tests** cover the instance state machine, the ring buffer, billing maths, the SigV4 verifier (checked
+  against the example signatures in AWS's own documentation), encryption, rate limiting and the benchmark.
+- **Integration tests** start the real Spring Boot server on a random port, many of them on an empty database
+  built only by the Flyway migrations. They cover the 401/403 rules, signed and forged S3 requests,
+  multi-tenant isolation, S3-to-Lambda triggers, chaos and self-healing, and the CLI driving the real server.
+- **CI** (GitHub Actions) builds and tests every push on Ubuntu with JDK 17 and builds the Docker image.
+
+---
+
+## Project layout
+
+```
+Mini-AWS/
+├── pom.xml                      parent Maven build (two modules)
+├── docker-compose.yml           run the server in a container
+├── docs/
+│   ├── ARCHITECTURE.md          tour of each subsystem
+│   └── adr/                     why the main design choices were made
+├── minicloud-api/               the server (Spring Boot) and the Swing console
+│   ├── Dockerfile
+│   └── src/main/
+│       ├── java/com/minicloud/api/
+│       │   ├── auth/            JWT, SigV4 check, rate limiting, key handling
+│       │   ├── iam/ compute/ storage/ lambda/ rds/ messaging/ route/
+│       │   ├── monitoring/ billing/ chaos/ benchmark/ architecture/
+│       │   ├── aws/             S3 XML wire protocol
+│       │   ├── websocket/       live task feed
+│       │   ├── domain/          JPA entities and repositories
+│       │   ├── config/          Spring configuration, startup, first-run data
+│       │   └── ui/              Swing desktop console (FlatLaf)
+│       └── resources/
+│           ├── application.properties
+│           └── db/migration/    Flyway migrations V1–V5
+└── minicloud-cli/               the `minicloud` command-line client (picocli)
+    └── src/main/java/com/minicloud/cli/
+        ├── commands/            config, auth, ec2, s3, lambda, billing, chaos, watch, bench
+        ├── config/              ~/.minicloud/config.json and environment overrides
+        ├── http/                REST client on java.net.http
+        └── output/              tables, colours and JSON output
 ```
 
 ---
 
-## 📄 License
-This project is open-source software licensed under the [MIT License](LICENSE).
+## Design notes and limits
+
+The reasoning behind the main decisions is written up as Architecture Decision Records:
+
+- [ADR-001](docs/adr/ADR-001-modular-monolith.md): one modular process instead of microservices
+- [ADR-002](docs/adr/ADR-002-instance-state-machine.md): a state machine for the instance lifecycle
+- [ADR-003](docs/adr/ADR-003-lock-free-ring-buffer.md): a lock-free ring buffer for the message queue
+- [ADR-004](docs/adr/ADR-004-byte-range-streaming.md): streaming byte ranges without loading whole files
+
+Known limits:
+
+- It imitates AWS behaviour; it does not reproduce every AWS API, error code or edge case.
+- Instances and functions run on the host (or in Docker) without strong resource isolation: only run code
+  you trust.
+- SQS queues live in memory and are lost on restart.
+- One server only: there is no clustering or replication.
+
+---
+
+## License
+
+[MIT](LICENSE)
