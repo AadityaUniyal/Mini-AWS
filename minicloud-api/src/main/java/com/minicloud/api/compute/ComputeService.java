@@ -81,10 +81,9 @@ public class ComputeService {
             }
         }
 
-        UUID instanceId = UUID.randomUUID();
-
+        // Leave the id unset: it is @GeneratedValue and the entity is @Version-ed, so a
+        // pre-assigned id makes Hibernate treat this new row as a detached entity.
         Instance instance = Instance.builder()
-                .id(instanceId)
                 .userId(userId)
                 .accountId(accountId)
                 .name(name)
@@ -102,6 +101,7 @@ public class ComputeService {
                 .build();
         
         Instance saved = instanceRepository.save(instance);
+        UUID instanceId = saved.getId();
 
         // Launch in compute runtime
         try {
