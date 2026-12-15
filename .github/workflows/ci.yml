@@ -57,5 +57,7 @@ jobs:
     - name: Upload Build Artifacts
       uses: actions/upload-artifact@v4
       with:
-        name: minicloud-api-jar
-        path: minicloud-api/target/*.jar
+        name: minicloud-jars
+        path: |
+          minicloud-api/target/*.jar
+          minicloud-cli/target/minicloud.jar

@@ -16,8 +16,8 @@
                                   +-------------------------------------------------------+
                                   |                     Client Layer                      |
                                   |  +------------------------+  +---------------------+  |
-                                  |  | Java Swing Desktop App |  | Python CLI / cURL   |  |
-                                  |  | (FlatLaf Dark Theme)   |  | (Click + Rich UI)   |  |
+                                  |  | Java Swing Desktop App |  | Java CLI / cURL     |  |
+                                  |  | (FlatLaf Dark Theme)   |  | (picocli, JDK HTTP) |  |
                                   |  +-----------+------------+  +----------+----------+  |
                                   +--------------|--------------------------|-------------+
                                                  | REST / WebSocket         |
@@ -70,9 +70,11 @@ MiniCloud offers standout capabilities that bridge simulation and production rea
 - Trigger controlled failure injections (`POST /api/v1/chaos/terminate-random-instance`).
 - The autonomous Auto Scaling background loop detects capacity deficits, spins up healthy replacements, and broadcasts recovery events via WebSocket.
 
-### 4. 💻 Ergonomic Python CLI (`minicloud`)
-- Full-featured command-line utility built with Python, Click, and Rich.
-- Interactive commands for EC2, S3, Lambda, Billing, Chaos testing, and System status.
+### 4. 💻 Java Command-Line Client (`minicloud`)
+- A separate Maven module written in Java 17 with picocli and the JDK's own `HttpClient`, packaged as one runnable jar.
+- Commands for EC2, S3, Lambda (including S3 triggers), Billing and Chaos testing, plus live task streaming over the server's WebSocket.
+- Waits for background tasks (instance launches, uploads) to finish, colours lifecycle states, and prints raw JSON with `--json` for scripting.
+- Tested against a fake server in its own module, and end to end against the real Spring Boot server in the API's integration tests.
 
 ### 5. 🐳 1-Command Docker Compose Setup
 - Single command `docker compose up` brings up the complete serverless cloud monolith in containerized mode with volume persistence and health checks.
@@ -160,10 +162,15 @@ Mini-AWS/
 │       │       ├── application.properties ← Default H2 zero-install config
 │       │       └── db/migration/   ← Flyway database migrations (V1–V4)
 │       └── test/                   ← Comprehensive unit & integration test suites
-└── minicloud-cli/                  ← Interactive Python CLI package
-    ├── pyproject.toml              ← CLI package manifest
-    ├── README.md                   ← CLI command reference
-    └── minicloud/                  ← CLI command implementations
+└── minicloud-cli/                  ← Java command-line client (picocli)
+    ├── pom.xml                     ← Builds target/minicloud.jar (runnable, all dependencies inside)
+    └── src/
+        ├── main/java/com/minicloud/cli/
+        │   ├── commands/           ← config, auth, ec2, s3, lambda, billing, chaos, watch
+        │   ├── config/             ← ~/.minicloud/config.json and env overrides
+        │   ├── http/               ← REST client on java.net.http
+        │   └── output/             ← Tables, colours and JSON output
+        └── test/                   ← Command tests against an in-process fake server
 ```
 
 ---
@@ -174,7 +181,6 @@ Mini-AWS/
 - **Java 17 LTS** (OpenJDK / Eclipse Adoptium / Oracle JDK)
 - **Maven 3.8+** (or use included `./mvnw`)
 - **Docker Desktop** (optional, recommended for sandboxed Lambda/EC2 containers)
-- **Python 3.9+** (optional, for the CLI)
 
 ---
 
@@ -211,26 +217,47 @@ docker compose up --build
 
 ## 🛠️ CLI Quick Start
 
+The CLI is built with the rest of the project; `./mvnw clean package` produces `minicloud-cli/target/minicloud.jar`.
+Start the server in WEB mode first (Option 2 above), then:
+
 ```bash
-cd minicloud-cli
-pip install -e .
+alias minicloud='java -jar minicloud-cli/target/minicloud.jar'   # PowerShell: function minicloud { java -jar minicloud-cli\target\minicloud.jar @args }
 
-# Log in
-minicloud auth login --username root --password password
+# Point at the server (default http://localhost:8080) and log in.
+# A fresh database seeds the demo user admin / admin123; the password is prompted for.
+minicloud config set-endpoint http://localhost:8080
+minicloud auth login -u admin
+minicloud auth whoami
 
-# Check cloud status
-minicloud status
+# EC2: launch, list, run a command inside, terminate
+minicloud ec2 launch --name test-vm --type T2_MICRO
+minicloud ec2 list
+minicloud ec2 exec <instance-id> hostname
+minicloud ec2 terminate <instance-id>
 
-# Launch an EC2 instance
-minicloud ec2 launch --name test-vm --type t2.micro
-
-# Upload to S3
+# S3: make a bucket, upload, list, download
 minicloud s3 mb my-bucket
-minicloud s3 cp README.md s3://my-bucket/README.md
+minicloud s3 upload my-bucket README.md
+minicloud s3 ls my-bucket
+minicloud s3 download my-bucket README.md -o copy-of-readme.md
 
-# Inspect Rightsizing Recommendations
+# Lambda: upload code, register, invoke, run on every upload
+minicloud lambda create --name hello --runtime PYTHON --bucket my-bucket --code-file hello.py
+minicloud lambda invoke hello --payload '{"name":"MiniCloud"}'
+minicloud lambda trigger add my-bucket hello
+minicloud lambda logs hello
+
+# Costs, chaos and live events
+minicloud billing estimate --instance-type T2_MICRO
 minicloud billing recommendations
+minicloud chaos terminate-random
+minicloud watch tasks
 ```
+
+Every command takes `--help`, and `--json` prints the server's JSON for scripting.
+Settings live in `~/.minicloud/config.json`; `MINICLOUD_ENDPOINT` and `MINICLOUD_TOKEN` override them, and
+`--endpoint URL` overrides both for a single command. Exit codes: `0` success, `1` failed request,
+`2` usage error, and `ec2 exec` / `lambda invoke` pass on the exit code of the command or function.
 
 ---
 
@@ -243,12 +270,14 @@ minicloud billing recommendations
 | **IAM** | `GET` | `/api/v1/iam/users` | List IAM users for active account |
 | **IAM** | `POST` | `/api/v1/iam/policies` | Create AWS JSON policy |
 | **EC2** | `GET` | `/api/v1/compute/instances` | List all compute instances |
-| **EC2** | `POST` | `/api/v1/compute/instances` | Launch a new VM instance |
+| **EC2** | `POST` | `/api/v1/compute/instances/launch` | Launch a new VM instance (returns a background task) |
 | **EC2** | `DELETE` | `/api/v1/compute/instances/{id}` | Terminate an EC2 instance |
 | **S3** | `GET` | `/api/v1/storage/buckets` | List all S3 buckets |
-| **S3** | `POST` | `/api/v1/storage/buckets/{name}/objects` | Upload S3 object |
-| **Lambda** | `GET` | `/api/v1/lambda/functions` | List serverless functions |
-| **Lambda** | `POST` | `/api/v1/lambda/functions/{name}/invoke` | Synchronously invoke a function |
+| **S3** | `POST` | `/api/v1/storage/buckets?name={name}` | Create a bucket |
+| **S3** | `POST` | `/api/v1/storage/buckets/{name}/upload` | Upload S3 object (multipart, returns a background task) |
+| **S3** | `GET` | `/api/v1/storage/buckets/{name}/objects/{key}` | Download S3 object |
+| **Lambda** | `GET` | `/api/v1/lambda` | List serverless functions |
+| **Lambda** | `POST` | `/api/v1/lambda/invoke/{name}` | Synchronously invoke a function |
 | **Lambda** | `POST` | `/api/v1/lambda/triggers` | Create S3-to-Lambda trigger |
 | **Billing** | `GET` | `/api/v1/billing/summary` | Get aggregated account cost ledger |
 | **Billing** | `GET` | `/api/v1/billing/recommendations` | Get telemetry rightsizing advice |
@@ -265,15 +294,14 @@ minicloud billing recommendations
 
 ## 🧪 Running Automated Tests
 
-Run the full Maven test suite (Unit & Integration tests):
+Run the full Maven test suite (unit and integration tests for the API and the CLI):
 ```bash
 ./mvnw clean test
 ```
 
-Run Python CLI tests:
+Run only the CLI module's tests:
 ```bash
-cd minicloud-cli
-pytest
+./mvnw test -pl minicloud-cli
 ```
 
 ---

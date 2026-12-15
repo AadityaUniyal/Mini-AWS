@@ -137,6 +137,12 @@
             <artifactId>spring-security-test</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- The CLI is driven against the real server in CliAgainstRunningServerIntegrationTest -->
+        <dependency>
+            <groupId>com.minicloud</groupId>
+            <artifactId>minicloud-cli</artifactId>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>org.quicktheories</groupId>
             <artifactId>quicktheories</artifactId>

@@ -12,6 +12,7 @@
     <description>Self-hosted AWS-equivalent cloud service platform</description>
 
     <modules>
+        <module>minicloud-cli</module>
         <module>minicloud-api</module>
     </modules>
 
@@ -28,6 +29,7 @@
         <springdoc.version>2.5.0</springdoc.version>
         <quicktheories.version>0.26</quicktheories.version>
         <testcontainers.version>1.19.7</testcontainers.version>
+        <picocli.version>4.7.7</picocli.version>
     </properties>
 
     <dependencyManagement>
@@ -89,6 +91,20 @@
                 <groupId>org.springdoc</groupId>
                 <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
                 <version>${springdoc.version}</version>
+            </dependency>
+
+            <!-- picocli: command-line parsing for the minicloud CLI -->
+            <dependency>
+                <groupId>info.picocli</groupId>
+                <artifactId>picocli</artifactId>
+                <version>${picocli.version}</version>
+            </dependency>
+
+            <!-- The CLI module, used by the API's integration tests -->
+            <dependency>
+                <groupId>com.minicloud</groupId>
+                <artifactId>minicloud-cli</artifactId>
+                <version>${project.version}</version>
             </dependency>
 
             <!-- Property-based Testing -->

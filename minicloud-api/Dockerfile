@@ -12,10 +12,16 @@ WORKDIR /app
 COPY mvnw ./
 COPY .mvn ./.mvn
 COPY pom.xml ./
+COPY minicloud-cli/pom.xml ./minicloud-cli/
 COPY minicloud-api/pom.xml ./minicloud-api/
 
-# Download dependencies (cached layer)
-RUN chmod +x mvnw && ./mvnw dependency:go-offline -pl minicloud-api -am -q
+# The API's integration tests depend on the CLI module. go-offline cannot download a
+# module of this build, so install the small CLI module locally first.
+COPY minicloud-cli/src ./minicloud-cli/src
+RUN chmod +x mvnw && ./mvnw -B -q install -pl minicloud-cli -am -DskipTests
+
+# Download the API's dependencies (cached layer)
+RUN ./mvnw -B -q dependency:go-offline -pl minicloud-api
 
 # Copy source code
 COPY minicloud-api/src ./minicloud-api/src
