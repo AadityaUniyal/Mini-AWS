@@ -158,13 +158,12 @@ Mini-AWS/
 │       │   │   └── ui/             ← FlatLaf AWS Dark/Light Java Swing Console
 │       │   └── resources/
 │       │       ├── application.properties ← Default H2 zero-install config
-│       │       └── db/migration/   ← Flyway database migrations (V1, V2, V3)
+│       │       └── db/migration/   ← Flyway database migrations (V1–V4)
 │       └── test/                   ← Comprehensive unit & integration test suites
-├── minicloud-cli/                  ← Interactive Python CLI package
-│   ├── pyproject.toml              ← CLI package manifest
-│   ├── README.md                   ← CLI command reference
-│   └── minicloud/                  ← CLI command implementations
-└── e2e-tests/                      ← End-to-end integration test suites
+└── minicloud-cli/                  ← Interactive Python CLI package
+    ├── pyproject.toml              ← CLI package manifest
+    ├── README.md                   ← CLI command reference
+    └── minicloud/                  ← CLI command implementations
 ```
 
 ---
@@ -175,7 +174,7 @@ Mini-AWS/
 - **Java 17 LTS** (OpenJDK / Eclipse Adoptium / Oracle JDK)
 - **Maven 3.8+** (or use included `./mvnw`)
 - **Docker Desktop** (optional, recommended for sandboxed Lambda/EC2 containers)
-- **Python 3.9+** (optional, for CLI and E2E tests)
+- **Python 3.9+** (optional, for the CLI)
 
 ---
 
