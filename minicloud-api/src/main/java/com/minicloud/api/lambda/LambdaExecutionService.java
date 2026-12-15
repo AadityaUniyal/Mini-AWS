@@ -107,7 +107,8 @@ public class LambdaExecutionService {
                 .orElseThrow(() -> new IllegalArgumentException("Function not found: " + functionName));
 
         if (fn.getStatus() == Function.FunctionStatus.DISABLED) {
-            return InvocationResult.error("Function '" + functionName + "' is DISABLED.", 0);
+            // Non-zero like every other refusal here; 0 made the HTTP trigger answer 200 as if it ran.
+            return InvocationResult.error("Function '" + functionName + "' is DISABLED.", -1);
         }
 
         String accountId = fn.getAccountId() != null ? fn.getAccountId() : "default";

@@ -175,7 +175,10 @@ public class StorageController {
 
         Bucket bucket = resolveBucket(name, userId);
 
-        if (!storageService.isBucketEmpty(bucket.getAccountId() != null ? bucket.getAccountId() : bucket.getUserId().toString(), name)) {
+        // Ask the database, not the disk: objects are written under the owner's user
+        // directory, while the bucket directory is created under the account, so a
+        // directory check looked at the wrong folder and let non-empty buckets be deleted.
+        if (objectRepository.countByBucketId(bucket.getId()) > 0) {
             return ResponseEntity.status(HttpStatus.BAD_REQUEST)
                     .body(ApiResponse.error("Bucket is not empty"));
         }
@@ -183,7 +186,10 @@ public class StorageController {
         objectRepository.deleteAllByBucketId(bucket.getId());
         bucketRepository.delete(bucket);
         storageService.deleteBucketDirectory(bucket.getAccountId() != null ? bucket.getAccountId() : bucket.getUserId().toString(), name);
-        
+        if (bucket.getUserId() != null) {
+            storageService.deleteBucketDirectory(bucket.getUserId(), name);
+        }
+
         String username = SecurityUtils.getAuthenticatedUsername();
         auditService.recordSuccess(username, "S3", "DeleteBucket", name);
         
