@@ -58,6 +58,14 @@
             <scope>runtime</scope>
         </dependency>
 
+        <!-- Flyway (runs db/migration on startup; version managed by the Spring Boot BOM).
+             Boot 3.2 ships Flyway 9.x, where H2 and PostgreSQL support live in flyway-core.
+             When upgrading to Boot 3.3+ (Flyway 10), also add flyway-database-postgresql. -->
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-core</artifactId>
+        </dependency>
+
         <!-- H2 Database (used by RDS service to spin up local DB instances) -->
         <dependency>
             <groupId>com.h2database</groupId>
