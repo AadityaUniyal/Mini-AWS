@@ -159,6 +159,22 @@ class CliAgainstRunningServerIntegrationTest extends FreshSchemaIntegrationTestS
     }
 
     @Test
+    void benchmarksAreMeasuredNotMadeUp() throws Exception {
+        Run server = cli("bench", "server", "-n", "100", "--json");
+        assertSucceeded(server);
+        JsonNode results = objectMapper.readTree(server.out()).path("results");
+        assertEquals(5, results.size(), server::toString);
+        for (JsonNode measurement : results) {
+            assertTrue(measurement.path("opsPerSecond").asDouble() > 0, server::toString);
+            assertTrue(measurement.path("p50Micros").asDouble() <= measurement.path("p99Micros").asDouble(), server::toString);
+        }
+
+        Run http = cli("bench", "http", "-c", "2", "-n", "40", "--warmup", "5", "--json");
+        assertSucceeded(http);
+        assertEquals(40, objectMapper.readTree(http.out()).path("statusCodes").path("200").asInt(), http::toString);
+    }
+
+    @Test
     void watchTasksStreamsAnUploadOverTheWebSocket() throws Exception {
         String bucket = "watch-" + UUID.randomUUID().toString().substring(0, 8);
         assertSucceeded(cli("s3", "mb", bucket));

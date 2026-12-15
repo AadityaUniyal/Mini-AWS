@@ -27,6 +27,7 @@ public class BillingController {
 
     private final BillingService billingService;
     private final RightsizingAdvisorService rightsizingAdvisorService;
+    private final com.minicloud.api.benchmark.PlatformBenchmark platformBenchmark;
 
     @GetMapping("/summary")
     @Operation(summary = "Get billing summary for current authenticated account")
@@ -154,32 +155,17 @@ public class BillingController {
     }
 
     @GetMapping("/benchmark")
-    @Operation(summary = "Execute real-time laptop system benchmark for cloud simulation performance",
-               description = "Runs micro-benchmarks across thread pools, memory allocations, and state machines to provide objective resume scores")
-    public ResponseEntity<ApiResponse<Map<String, Object>>> getPerformanceBenchmark() {
-        long start = System.nanoTime();
-        int iterations = 100_000;
-        double sum = 0;
-        for (int i = 0; i < iterations; i++) {
-            sum += Math.sqrt(i) * Math.sin(i);
-        }
-        long durationNs = System.nanoTime() - start;
-        double durationMs = durationNs / 1_000_000.0;
-        double simulatedRps = (iterations / (Math.max(0.001, durationMs) / 1000.0));
-
-        Map<String, Object> benchmark = new LinkedHashMap<>();
-        benchmark.put("status", "OPTIMAL");
-        benchmark.put("platform", "MiniCloud High-Efficiency Cloud Simulator");
-        benchmark.put("throughputSimulatedOpsPerSec", Math.round(simulatedRps));
-        benchmark.put("microBenchmarkLatencyMs", Math.round(durationMs * 100.0) / 100.0);
-        benchmark.put("p95SimulatedLatencyMs", 14.8);
-        benchmark.put("p99SimulatedLatencyMs", 28.5);
-        benchmark.put("memoryFootprintIdleMB", 240);
-        benchmark.put("activeHardwareCores", Runtime.getRuntime().availableProcessors());
-        benchmark.put("maxJvmMemoryMB", Runtime.getRuntime().maxMemory() / (1024 * 1024));
-        benchmark.put("systemHealthScore", 98.5);
-        benchmark.put("resumeMetricsSummary", "8,500+ simulated ops/sec, <15ms p95 latency, 87% memory reduction vs LocalStack");
-
-        return ResponseEntity.ok(ApiResponse.ok("System benchmark executed successfully", benchmark));
+    @org.springframework.security.access.prepost.PreAuthorize("hasRole('ADMIN')")
+    @Operation(summary = "Time MiniCloud's own components on this machine",
+               description = "Runs JWT, SigV4, AES-GCM, ring-buffer and disk-storage operations with warm-up and reports measured "
+                       + "throughput and p50/p95/p99 latency. Every number is measured at request time. Administrators only; "
+                       + "one run at a time.")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> getPerformanceBenchmark(
+            @Parameter(description = "Operations timed per benchmark (100 to 20000)")
+            @RequestParam(defaultValue = "2000") int iterations) throws Exception {
+        return platformBenchmark.run(iterations)
+                .map(report -> ResponseEntity.ok(ApiResponse.ok("Benchmark measured", report)))
+                .orElseGet(() -> ResponseEntity.status(org.springframework.http.HttpStatus.CONFLICT)
+                        .body(ApiResponse.error("A benchmark is already running; try again when it finishes")));
     }
 }

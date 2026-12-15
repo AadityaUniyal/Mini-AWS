@@ -53,7 +53,7 @@ class MiniCloudCliTest {
 
         CliRunner.Result help = cli.run("--help");
         assertEquals(0, help.exitCode(), help::toString);
-        for (String command : new String[]{"config", "auth", "ec2", "s3", "lambda", "billing", "chaos", "watch"}) {
+        for (String command : new String[]{"config", "auth", "ec2", "s3", "lambda", "billing", "chaos", "watch", "bench"}) {
             assertTrue(help.out().contains(command), "help should list " + command);
         }
     }
@@ -276,6 +276,53 @@ class MiniCloudCliTest {
         CliRunner.Result result = cli.run("s3", "ls");
         assertEquals(1, result.exitCode(), result::toString);
         assertTrue(result.err().contains("Token expired") && result.err().contains("auth login"), result::toString);
+    }
+
+    @Test
+    void benchHttpCountsEveryRequestAndReportsPercentiles() throws Exception {
+        loggedIn();
+        server.onJson("GET /api/v1/compute/instances", "{\"success\":true,\"data\":[]}");
+
+        CliRunner.Result result = cli.run("bench", "http", "-c", "4", "-n", "50", "--warmup", "10", "--json");
+        assertEquals(0, result.exitCode(), result::toString);
+        JsonNode report = MAPPER.readTree(result.out());
+        assertEquals(50, report.path("statusCodes").path("200").asInt(), result::toString);
+        assertTrue(report.path("requestsPerSecond").asDouble() > 0);
+        assertTrue(report.path("p50Ms").asDouble() <= report.path("p99Ms").asDouble());
+        assertEquals(60, server.requests().size(), "50 measured + 10 warm-up");
+    }
+
+    @Test
+    void benchHttpFailsWhenTheRateLimiterAnswers() {
+        loggedIn();
+        server.on("GET /api/v1/compute/instances", Reply.json(429, "{\"success\":false,\"message\":\"Rate limit exceeded\"}"));
+
+        CliRunner.Result result = cli.run("bench", "http", "-n", "5", "--warmup", "0");
+        assertEquals(1, result.exitCode(), result::toString);
+        assertTrue(result.err().contains("rate limited"), result::toString);
+    }
+
+    @Test
+    void benchServerPrintsTheMeasuredTable() {
+        loggedIn();
+        server.onJson("GET /api/v1/billing/benchmark", "{\"success\":true,\"data\":{\"measuredAt\":\"2026-12-15T00:00:00Z\","
+                + "\"method\":\"m\",\"environment\":{\"os\":\"TestOS\",\"availableProcessors\":8},"
+                + "\"results\":[{\"name\":\"sigv4.verify\",\"opsPerSecond\":123456.7,\"p50Micros\":7.5,"
+                + "\"p95Micros\":9.1,\"p99Micros\":12.0,\"maxMicros\":80.2}]}}");
+
+        CliRunner.Result result = cli.run("bench", "server", "-n", "500");
+        assertEquals(0, result.exitCode(), result::toString);
+        assertEquals("iterations=500", server.only("GET", "/api/v1/billing/benchmark").query());
+        assertTrue(result.out().contains("sigv4.verify") && result.out().contains("123,457") && result.out().contains("9.1 us"),
+                result::toString);
+    }
+
+    @Test
+    void watchTasksNeedsALogin() {
+        cli.run("config", "set-endpoint", server.url());
+        CliRunner.Result result = cli.run("watch", "tasks", "--timeout", "1");
+        assertEquals(1, result.exitCode(), result::toString);
+        assertTrue(result.err().contains("Not logged in"), result::toString);
     }
 
     @Test

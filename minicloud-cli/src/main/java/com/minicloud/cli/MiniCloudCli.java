@@ -2,6 +2,7 @@ package com.minicloud.cli;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.minicloud.cli.commands.AuthCommand;
+import com.minicloud.cli.commands.BenchCommand;
 import com.minicloud.cli.commands.BillingCommand;
 import com.minicloud.cli.commands.ChaosCommand;
 import com.minicloud.cli.commands.ConfigCommand;
@@ -50,6 +51,7 @@ import java.util.Properties;
                 BillingCommand.class,
                 ChaosCommand.class,
                 WatchCommand.class,
+                BenchCommand.class,
                 HelpCommand.class
         })
 public class MiniCloudCli implements Runnable {

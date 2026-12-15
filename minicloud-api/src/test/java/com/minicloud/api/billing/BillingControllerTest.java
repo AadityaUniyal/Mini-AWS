@@ -28,21 +28,26 @@ class BillingControllerTest {
     @Mock
     private RightsizingAdvisorService rightsizingAdvisorService;
 
+    @Mock
+    private com.minicloud.api.benchmark.PlatformBenchmark platformBenchmark;
+
     @InjectMocks
     private BillingController billingController;
 
     @Test
-    void testPerformanceBenchmarkGeneratesScores() {
-        ResponseEntity<ApiResponse<Map<String, Object>>> response = billingController.getPerformanceBenchmark();
+    void benchmarkReturnsTheMeasuredReport() throws Exception {
+        Map<String, Object> report = Map.of("results", List.of());
+        when(platformBenchmark.run(500)).thenReturn(java.util.Optional.of(report));
+
+        ResponseEntity<ApiResponse<Map<String, Object>>> response = billingController.getPerformanceBenchmark(500);
         assertEquals(HttpStatus.OK, response.getStatusCode());
-        assertNotNull(response.getBody());
-        Map<String, Object> data = response.getBody().getData();
-        assertNotNull(data);
-        assertEquals("OPTIMAL", data.get("status"));
-        assertTrue((Long) data.get("throughputSimulatedOpsPerSec") > 0);
-        assertEquals(14.8, data.get("p95SimulatedLatencyMs"));
-        assertEquals(240, data.get("memoryFootprintIdleMB"));
-        assertEquals(98.5, data.get("systemHealthScore"));
+        assertSame(report, response.getBody().getData());
+    }
+
+    @Test
+    void aSecondConcurrentBenchmarkIsRefused() throws Exception {
+        when(platformBenchmark.run(anyInt())).thenReturn(java.util.Optional.empty());
+        assertEquals(HttpStatus.CONFLICT, billingController.getPerformanceBenchmark(2000).getStatusCode());
     }
 
     @Test
