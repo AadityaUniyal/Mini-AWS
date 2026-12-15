@@ -24,6 +24,7 @@ import java.util.UUID;
 public class JwtFilter extends OncePerRequestFilter {
 
     private final JwtUtil jwtUtil;
+    private final SigV4Authenticator sigV4Authenticator;
 
     @Override
     protected void doFilterInternal(HttpServletRequest request,
@@ -33,16 +34,19 @@ public class JwtFilter extends OncePerRequestFilter {
         String token = extractTokenFromRequest(request);
 
         // 1. Check for standard AWS SigV4 / AWS credentials header
-        if (StringUtils.hasText(authHeader) && (authHeader.startsWith("AWS4-HMAC-SHA256") || authHeader.startsWith("AWS "))) {
+        // The signature is verified against the access key's secret; the header alone proves nothing.
+        // Older "AWS " (SigV2) headers are not accepted and leave the request unauthenticated.
+        if (StringUtils.hasText(authHeader) && authHeader.startsWith(SigV4Verifier.ALGORITHM + " ")) {
             if (SecurityContextHolder.getContext().getAuthentication() == null) {
-                String accountId = "123456789012";
-                UUID userId = UUID.fromString("00000000-0000-0000-0000-000000000001");
-                UserPrincipal principal = new UserPrincipal("aws-sdk-client", userId, accountId, "ADMIN", true);
-                java.util.List<SimpleGrantedAuthority> authorities = java.util.List.of(new SimpleGrantedAuthority("ROLE_ADMIN"));
-                UsernamePasswordAuthenticationToken authentication =
-                        new UsernamePasswordAuthenticationToken(principal, null, authorities);
-                authentication.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
-                SecurityContextHolder.getContext().setAuthentication(authentication);
+                sigV4Authenticator.authenticate(request).ifPresent(principal -> {
+                    java.util.List<SimpleGrantedAuthority> authorities = principal.getRole() != null
+                            ? java.util.List.of(new SimpleGrantedAuthority("ROLE_" + principal.getRole()))
+                            : java.util.List.of();
+                    UsernamePasswordAuthenticationToken authentication =
+                            new UsernamePasswordAuthenticationToken(principal, null, authorities);
+                    authentication.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
+                    SecurityContextHolder.getContext().setAuthentication(authentication);
+                });
             }
         } else if (StringUtils.hasText(token) && jwtUtil.validateToken(token)) {
             Map<String, Object> claims = jwtUtil.extractAllClaims(token);

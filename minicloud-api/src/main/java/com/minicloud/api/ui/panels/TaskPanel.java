@@ -143,7 +143,11 @@ public class TaskPanel extends JPanel {
         String baseUrl = System.getProperty("minicloud.api.url", System.getenv().getOrDefault("MINICLOUD_API_URL", "http://localhost:8080"));
         String wsUrl = baseUrl.replace("http://", "ws://").replace("https://", "wss://") + "/ws-events/tasks";
         
+        if (!ApiClient.isLoggedIn()) {
+            return; // the server only streams tasks to logged-in sessions
+        }
         client.newWebSocketBuilder()
+                .header("Authorization", "Bearer " + ApiClient.getSession().getToken())
                 .buildAsync(URI.create(wsUrl), listener)
                 .thenAccept(ws -> this.webSocket = ws);
     }

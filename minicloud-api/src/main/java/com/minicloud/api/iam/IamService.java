@@ -32,6 +32,7 @@ public class IamService {
     private final PolicyRepository policyRepository;
     private final PasswordEncoder passwordEncoder;
     private final com.minicloud.api.audit.AuditService auditService;
+    private final com.minicloud.api.auth.SecretCipher secretCipher;
 
     private static final DateTimeFormatter FMT = DateTimeFormatter.ISO_LOCAL_DATE_TIME;
 
@@ -142,12 +143,15 @@ public class IamService {
         SecurityUtils.validateAccountOwnership(user.getAccountId());
 
         String rawKeyId = "MCAK-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16).toUpperCase();
-        String rawSecret = UUID.randomUUID().toString().replace("-", "") + UUID.randomUUID().toString().replace("-", "");
+        // 30 random bytes as 40 Base64 characters, the same shape as an AWS secret access key.
+        String rawSecret = com.minicloud.api.auth.ServerSecrets.randomPassword(30);
 
         AccessKey accessKey = AccessKey.builder()
                 .user(user)
                 .keyId(rawKeyId)
                 .secretKeyHash(passwordEncoder.encode(rawSecret))
+                .secretKeyEncrypted(secretCipher.encrypt(rawSecret))
+                .createdAt(LocalDateTime.now())
                 .active(true)
                 .build();
 

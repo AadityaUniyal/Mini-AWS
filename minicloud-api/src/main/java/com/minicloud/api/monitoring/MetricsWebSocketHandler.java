@@ -10,7 +10,6 @@ import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.ConcurrentWebSocketSessionDecorator;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
 
-import java.net.URI;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -105,15 +104,14 @@ public class MetricsWebSocketHandler extends TextWebSocketHandler {
         }
     }
 
+    /**
+     * The account comes from the authenticated handshake, never from the URL: a query
+     * parameter would let any client subscribe to another account's data.
+     */
     private String extractAccountId(WebSocketSession session) {
-        URI uri = session.getUri();
-        if (uri != null && uri.getQuery() != null) {
-            for (String pair : uri.getQuery().split("&")) {
-                String[] parts = pair.split("=", 2);
-                if (parts.length == 2 && "accountId".equalsIgnoreCase(parts[0])) {
-                    return parts[1];
-                }
-            }
+        if (session.getPrincipal() instanceof org.springframework.security.core.Authentication authentication
+                && authentication.getPrincipal() instanceof com.minicloud.api.auth.UserPrincipal principal) {
+            return principal.getAccountId();
         }
         return null;
     }

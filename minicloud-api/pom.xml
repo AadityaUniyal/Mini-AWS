@@ -199,6 +199,10 @@
                 <version>3.2.5</version>
                 <configuration>
                     <argLine>-Dfile.encoding=UTF-8 @{argLine}</argLine>
+                    <systemPropertyVariables>
+                        <!-- Generated test keys and passwords go to target/, not the real data folder -->
+                        <minicloud.secrets.dir>${project.build.directory}/test-secrets</minicloud.secrets.dir>
+                    </systemPropertyVariables>
                 </configuration>
             </plugin>
             <plugin>

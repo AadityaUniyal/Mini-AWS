@@ -42,10 +42,16 @@ public class WatchCommand {
             URI uri = webSocketUri(api().endpoint(), "/ws-events/tasks");
             BlockingQueue<Event> events = new LinkedBlockingQueue<>();
 
+            String token = api().token();
+            if (token == null || token.isBlank()) {
+                throw new CliException("Not logged in. Run: minicloud auth login -u <username>");
+            }
             WebSocket socket;
             try {
                 socket = cli().httpClient().newWebSocketBuilder()
                         .connectTimeout(Duration.ofSeconds(5))
+                        // The server only streams to authenticated sessions, and only their own account's tasks.
+                        .header("Authorization", "Bearer " + token)
                         .buildAsync(uri, new QueueingListener(events))
                         .join();
             } catch (CompletionException e) {

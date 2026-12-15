@@ -22,6 +22,11 @@ public class DataSeeder implements CommandLineRunner {
     private final PolicyRepository policyRepository;
     private final PasswordEncoder passwordEncoder;
     private final com.minicloud.api.route.VpcService vpcService;
+    private final com.minicloud.api.auth.ServerSecrets serverSecrets;
+
+    /** MINICLOUD_ADMIN_PASSWORD; when empty a random password is generated on first start. */
+    @org.springframework.beans.factory.annotation.Value("${minicloud.admin.initial-password:}")
+    private String initialAdminPassword;
 
     @Override
     @Transactional
@@ -68,11 +73,20 @@ public class DataSeeder implements CommandLineRunner {
             Policy adminPolicy = policyRepository.findByName("AdministratorAccess")
                     .orElseThrow(() -> new RuntimeException("AdministratorAccess policy not found"));
 
+            String password = initialAdminPassword;
+            String passwordSource = "MINICLOUD_ADMIN_PASSWORD";
+            if (password == null || password.isBlank()) {
+                // No built-in default: generate one and leave it in a file only the server user can read.
+                password = com.minicloud.api.auth.ServerSecrets.randomPassword(12);
+                // A file left from an earlier database is stale (that database is gone), so replace it.
+                passwordSource = serverSecrets.writePrivateFile("initial-admin-password.txt", password + System.lineSeparator()).toString();
+            }
+
             User admin = User.builder()
                     .username("admin")
                     .email("admin@minicloud.io")
                     .accountId("123456789012")
-                    .passwordHash(passwordEncoder.encode("admin123"))
+                    .passwordHash(passwordEncoder.encode(password))
                     .role(UserRole.ADMIN)
                     .rootUser(true)
                     .enabled(true)
@@ -89,7 +103,7 @@ public class DataSeeder implements CommandLineRunner {
             log.info("  Account ID: 123456789012");
             log.info("  Email     : admin@minicloud.io");
             log.info("  Username  : admin");
-            log.info("  Password  : ********** (see documentation)");
+            log.info("  Password  : in {}", passwordSource);
             log.info("  UI       : Java Swing Desktop Panel (auto-opened)");
             log.info("  Health   : http://localhost:8080/actuator/health");
             log.info("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");

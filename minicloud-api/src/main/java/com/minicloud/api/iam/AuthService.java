@@ -10,6 +10,7 @@ import com.minicloud.api.dto.LoginRequest;
 import com.minicloud.api.dto.LoginResponse;
 import com.minicloud.api.dto.RootLoginRequest;
 import lombok.RequiredArgsConstructor;
+import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 
@@ -29,15 +30,15 @@ public class AuthService {
         User user;
         if ("ROOT".equalsIgnoreCase(request.getLoginType()) || (request.getEmail() != null && !request.getEmail().isBlank() && request.getAccountId() == null)) {
             user = userRepository.findByEmail(request.getEmail())
-                    .orElseThrow(() -> new RuntimeException("Invalid credentials"));
+                    .orElseThrow(() -> new BadCredentialsException("Invalid credentials"));
         } else if (request.getAccountId() != null && !request.getAccountId().isBlank()) {
             user = userRepository.findByAccountIdAndUsername(request.getAccountId(), request.getUsername())
-                    .orElseThrow(() -> new RuntimeException("Invalid credentials"));
+                    .orElseThrow(() -> new BadCredentialsException("Invalid credentials"));
         } else if (request.getUsername() != null && !request.getUsername().isBlank()) {
             user = userRepository.findByUsername(request.getUsername())
-                    .orElseThrow(() -> new RuntimeException("Invalid credentials"));
+                    .orElseThrow(() -> new BadCredentialsException("Invalid credentials"));
         } else {
-            throw new RuntimeException("Invalid credentials: username/email or accountId required");
+            throw new IllegalArgumentException("A username, email or account id is required");
         }
 
         return createLoginResponse(user, request.getPassword());
@@ -45,19 +46,19 @@ public class AuthService {
 
     public LoginResponse loginRoot(RootLoginRequest request) {
         User user = userRepository.findByEmail(request.getEmail())
-                .orElseThrow(() -> new RuntimeException("Invalid credentials"));
+                .orElseThrow(() -> new BadCredentialsException("Invalid credentials"));
         return createLoginResponse(user, request.getPassword());
     }
 
     public LoginResponse loginIam(IamLoginRequest request) {
         User user = userRepository.findByAccountIdAndUsername(request.getAccountId(), request.getUsername())
-                .orElseThrow(() -> new RuntimeException("Invalid credentials"));
+                .orElseThrow(() -> new BadCredentialsException("Invalid credentials"));
         return createLoginResponse(user, request.getPassword());
     }
 
     private LoginResponse createLoginResponse(User user, String rawPassword) {
         if (!passwordEncoder.matches(rawPassword, user.getPasswordHash())) {
-            throw new RuntimeException("Invalid credentials");
+            throw new BadCredentialsException("Invalid credentials");
         }
 
         user.setLastLogin(LocalDateTime.now());
@@ -87,7 +88,7 @@ public class AuthService {
 
     public User register(CreateUserRequest request) {
         if (userRepository.existsByEmail(request.getEmail())) {
-            throw new RuntimeException("Email already exists: " + request.getEmail());
+            throw new IllegalStateException("Email already exists: " + request.getEmail());
         }
 
         String accountId = generateAccountId();

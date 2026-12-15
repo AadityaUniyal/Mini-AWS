@@ -50,6 +50,7 @@ RUN mkdir -p minicloud-data/db \
              minicloud-data/lambda-tmp \
              minicloud-data/logs \
              minicloud-data/rds \
+             minicloud-data/secrets \
     && chown -R minicloud:minicloud /app
 
 USER minicloud

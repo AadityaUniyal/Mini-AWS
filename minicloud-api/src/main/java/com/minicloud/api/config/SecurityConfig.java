@@ -35,17 +35,19 @@ public class SecurityConfig {
             "/auth/**",
             "/api/v1/auth/**",
             "/h2-console/**",
-            "/actuator/**",
+            "/actuator/health", "/actuator/health/**", "/actuator/info", // metrics need a login
             "/swagger-ui/**",
             "/swagger-ui.html",
             "/v3/api-docs/**",
-            "/actuator/**",
             "/site/**",        // MiniCDN: publicly accessible static sites
-            "/lambda/invoke/**", // MiniLambda: public HTTP triggers
-            "/ws-events/**",    // WebSocket: real-time event streaming
-            "/s3/**",          // AWS S3 Wire Protocol Compatibility
-            "/s3"
+            "/lambda/invoke/**" // MiniLambda: public HTTP triggers
+            // Not public: /ws-events/** (needs a Bearer token on the handshake) and /s3/**
+            // (needs a Bearer token or a verified SigV4 signature). Unauthenticated callers
+            // used to reach both and act as the root user.
     };
+
+    private static final com.minicloud.api.auth.ApiAuthenticationErrors AUTH_ERRORS =
+            new com.minicloud.api.auth.ApiAuthenticationErrors();
 
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
@@ -61,6 +63,10 @@ public class SecurityConfig {
             .authorizeHttpRequests(auth -> auth
                 .requestMatchers(PUBLIC_PATHS).permitAll()
                 .anyRequest().authenticated()
+            )
+            .exceptionHandling(errors -> errors
+                .authenticationEntryPoint(AUTH_ERRORS)   // 401, not Spring's default 403
+                .accessDeniedHandler(AUTH_ERRORS)
             )
             .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class);
 

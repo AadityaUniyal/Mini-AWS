@@ -28,6 +28,8 @@ import static org.junit.jupiter.api.Assertions.*;
     "minicloud.system-tray.enabled=false",
     "minicloud.h2.tcp.enabled=false",
     "minicloud.execution.mode=LOCAL",
+    // There is no built-in admin password any more; the tests choose one.
+    "minicloud.admin.initial-password=admin123",
     // All requests come from 127.0.0.1; lift the per-IP limits so the suite is not throttled.
     "minicloud.rate-limit.api-requests-per-minute=100000",
     "minicloud.rate-limit.auth-requests-per-minute=1000",

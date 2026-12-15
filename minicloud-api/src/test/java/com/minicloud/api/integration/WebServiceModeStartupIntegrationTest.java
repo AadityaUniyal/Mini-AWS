@@ -24,8 +24,6 @@ import static org.junit.jupiter.api.Assertions.*;
  * 
  * Verifies that the application starts correctly in web mode without GUI components,
  * that Tomcat listens on the correct port, and that appropriate startup messages are logged.
- * 
- * **Validates: Requirements 1.1, 1.2, 1.3, 1.4, 2.1**
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @TestPropertySource(properties = {
@@ -62,8 +60,6 @@ class WebServiceModeStartupIntegrationTest {
      * - The headless property is set to true
      * - The Spring application context initializes successfully
      * - No AWT/Swing components are initialized
-     * 
-     * **Validates: Requirements 1.1, 1.2, 1.3**
      */
     @Test
     @DisplayName("Application starts in web mode without GUI")
@@ -92,8 +88,6 @@ class WebServiceModeStartupIntegrationTest {
      * - TCP connection to the server port succeeds
      * - The embedded Tomcat server is running and accepting connections
      * - The server is accessible via HTTP
-     * 
-     * **Validates: Requirements 2.1**
      */
     @Test
     @DisplayName("Tomcat listens on port 8080 (or configured port)")
@@ -120,10 +114,8 @@ class WebServiceModeStartupIntegrationTest {
      * 
      * Tests that:
      * - The application logs startup in web mode
-     * - Key service URLs are logged (H2 Console, Swagger UI, Health Check)
+     * - Key service URLs are logged (Swagger UI, Health Check)
      * - No desktop UI related messages are logged
-     * 
-     * **Validates: Requirements 1.4**
      */
     @Test
     @DisplayName("Startup logging messages are correct for web mode")
@@ -132,7 +124,6 @@ class WebServiceModeStartupIntegrationTest {
         // we verify the application behavior that would result from correct startup logging
         
         // Verify that the services mentioned in startup logs are actually accessible
-        verifyServiceEndpointAccessible("/h2-console", "H2 Console should be accessible");
         verifyServiceEndpointAccessible("/swagger-ui.html", "Swagger UI should be accessible");
         verifyServiceEndpointAccessible("/actuator/health", "Health Check should be accessible");
         
@@ -145,21 +136,17 @@ class WebServiceModeStartupIntegrationTest {
      * Verifies that all essential web service endpoints are accessible.
      * 
      * Tests that:
-     * - H2 Console is accessible
+     * - The H2 console is off unless MINICLOUD_H2_CONSOLE=true
      * - Swagger UI is accessible  
      * - Actuator health endpoint is accessible
      * - All endpoints return appropriate HTTP status codes
-     * 
-     * **Validates: Requirements 1.4, 2.1**
      */
     @Test
     @DisplayName("Essential web service endpoints are accessible")
     void essentialWebServiceEndpointsAreAccessible() {
-        // Test H2 Console accessibility
+        // The H2 console gives full database access, so it is off by default
         ResponseEntity<String> h2Response = restTemplate.getForEntity(baseUrl + "/h2-console", String.class);
-        assertTrue(h2Response.getStatusCode().is2xxSuccessful() || 
-                  h2Response.getStatusCode() == HttpStatus.FOUND, // Redirect is acceptable
-            "H2 Console should be accessible");
+        assertEquals(HttpStatus.NOT_FOUND, h2Response.getStatusCode(), "H2 console should be off by default");
 
         // Test Swagger UI accessibility
         ResponseEntity<String> swaggerResponse = restTemplate.getForEntity(baseUrl + "/swagger-ui.html", String.class);
@@ -186,8 +173,6 @@ class WebServiceModeStartupIntegrationTest {
      * - Database beans are present
      * - Security beans are present
      * - No desktop UI beans are present
-     * 
-     * **Validates: Requirements 1.3, 2.1**
      */
     @Test
     @DisplayName("Application context contains expected beans for web service mode")

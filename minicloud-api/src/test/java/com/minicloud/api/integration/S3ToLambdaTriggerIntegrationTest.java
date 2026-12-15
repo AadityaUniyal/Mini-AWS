@@ -24,6 +24,7 @@ import org.springframework.http.*;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
+import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.client.standard.StandardWebSocketClient;
@@ -42,8 +43,8 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Comprehensive integration test suite for Milestone 2 (R2):
- * S3-to-Lambda Asynchronous Event Triggers & WebSocket Streaming.
+ * Integration tests for the S3-to-Lambda event triggers:
+ * trigger CRUD, the S3 event payload, async invocation and the task feed.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @TestPropertySource(properties = {
@@ -167,7 +168,7 @@ public class S3ToLambdaTriggerIntegrationTest {
     }
 
     /**
-     * Test Requirement 2.2: REST CRUD API for triggers
+     * REST CRUD API for triggers
      * POST /api/v1/storage/triggers
      * GET /api/v1/storage/triggers
      * GET /api/v1/storage/triggers/{id}
@@ -251,7 +252,7 @@ public class S3ToLambdaTriggerIntegrationTest {
     }
 
     /**
-     * Test Requirement 2.2: CLI / Lambda Alias Endpoints
+     * CLI / Lambda Alias Endpoints
      * POST /api/v1/lambda/triggers
      * GET /api/v1/lambda/triggers
      * DELETE /api/v1/lambda/triggers/{id}
@@ -303,7 +304,7 @@ public class S3ToLambdaTriggerIntegrationTest {
     }
 
     /**
-     * Test Requirement 2.3: Standard AWS S3 Event Notification JSON Schema
+     * Standard AWS S3 Event Notification JSON Schema
      * Verifies standard Records[0].s3.bucket.name, Records[0].s3.object.key, Records[0].eventName, etc.
      */
     @Test
@@ -362,7 +363,7 @@ public class S3ToLambdaTriggerIntegrationTest {
     }
 
     /**
-     * Test Requirement 2.3: End-to-End S3 Upload to Lambda Asynchronous Invocation
+     * End-to-End S3 Upload to Lambda Asynchronous Invocation
      * Sets up a real Python Lambda function, registers trigger, uploads file to bucket,
      * and verifies that the Lambda function runs, receives the JSON payload over stdin,
      * and logs the execution.
@@ -470,7 +471,7 @@ else:
     }
 
     /**
-     * Test Requirement 2.3: Disabled Triggers Must Not Trigger Lambda Invocations
+     * Disabled Triggers Must Not Trigger Lambda Invocations
      */
     @Test
     void testDisabledTriggerDoesNotInvokeLambda() throws Exception {
@@ -515,21 +516,20 @@ else:
     }
 
     /**
-     * Test Requirement 2.4: WebSocket Task Streaming on /ws-events/tasks
-     * Connects a WebSocket client, performs upload and trigger dispatch, and verifies
-     * that real-time task update messages are streamed over WebSocket.
+     * /ws-events/tasks only streams to a signed-in user. This suite's security config lets
+     * every request through without a login, so the handshake arrives with no user: the
+     * server must close it and send none of the account's task updates. The signed-in
+     * stream is covered over real JWT auth by CliAgainstRunningServerIntegrationTest.
      */
     @Test
-    void testWebSocketTaskStreaming() throws Exception {
+    void anAnonymousTaskFeedIsClosedWithoutLeakingTasks() throws Exception {
         StandardWebSocketClient wsClient = new StandardWebSocketClient();
         BlockingQueue<String> receivedMessages = new LinkedBlockingQueue<>();
+        TestWebSocketClientHandler handler = new TestWebSocketClientHandler(receivedMessages);
 
         String wsUrl = "ws://localhost:" + port + "/ws-events/tasks";
 
-        WebSocketSession session = wsClient.execute(new TestWebSocketClientHandler(receivedMessages), wsUrl)
-                .get(5, TimeUnit.SECONDS);
-
-        assertTrue(session.isOpen(), "WebSocket session should be open");
+        WebSocketSession session = wsClient.execute(handler, wsUrl).get(5, TimeUnit.SECONDS);
 
         // Emit task updates via TaskService
         Task task = taskService.createTask(
@@ -551,17 +551,14 @@ else:
             }
         }
 
-        assertFalse(messages.isEmpty(), "WebSocket should have received task update messages");
-
-        boolean foundMatchingTask = messages.stream()
-                .anyMatch(m -> m.contains(task.getId().toString()) && m.contains("S3_TRIGGER_INVOCATION"));
-        assertTrue(foundMatchingTask, "WebSocket message should contain S3_TRIGGER_INVOCATION task updates");
-
-        session.close();
+        assertTrue(messages.isEmpty(), "An anonymous session must not receive task updates: " + messages);
+        assertEquals(CloseStatus.POLICY_VIOLATION.getCode(), handler.closeStatus.get(5, TimeUnit.SECONDS).getCode());
+        assertFalse(session.isOpen());
     }
 
     static class TestWebSocketClientHandler extends TextWebSocketHandler {
         private final BlockingQueue<String> queue;
+        final CompletableFuture<CloseStatus> closeStatus = new CompletableFuture<>();
 
         public TestWebSocketClientHandler(BlockingQueue<String> queue) {
             this.queue = queue;
@@ -570,6 +567,11 @@ else:
         @Override
         protected void handleTextMessage(WebSocketSession session, TextMessage message) {
             queue.offer(message.getPayload());
+        }
+
+        @Override
+        public void afterConnectionClosed(WebSocketSession session, CloseStatus status) {
+            closeStatus.complete(status);
         }
     }
 }

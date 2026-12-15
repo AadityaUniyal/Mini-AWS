@@ -7,7 +7,6 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import javax.crypto.SecretKey;
-import java.nio.charset.StandardCharsets;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
@@ -30,15 +29,17 @@ import java.util.Map;
 @Component
 public class JwtUtil {
 
-    @Value("${minicloud.jwt.secret}")
-    private String secret;
+    private final SecretKey signingKey;
+    private final long expiryMs;
 
-    @Value("${minicloud.jwt.expiry-ms}")
-    private long expiryMs;
+    public JwtUtil(ServerSecrets secrets, @Value("${minicloud.jwt.expiry-ms:86400000}") long expiryMs) {
+        // The key comes from MINICLOUD_JWT_SECRET or a generated key file, never from source code.
+        this.signingKey = Keys.hmacShaKeyFor(secrets.jwtKey());
+        this.expiryMs = expiryMs;
+    }
 
     private SecretKey getSigningKey() {
-        byte[] keyBytes = secret.getBytes(StandardCharsets.UTF_8);
-        return Keys.hmacShaKeyFor(keyBytes);
+        return signingKey;
     }
 
     public String generateToken(String username, String role, String userId, String accountId, boolean rootUser) {

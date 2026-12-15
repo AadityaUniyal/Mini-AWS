@@ -22,7 +22,11 @@ public class AccessKey {
     
     @Column(nullable = false)
     private String secretKeyHash;
-    
+
+    /** AES-GCM encrypted secret (see SecretCipher); null for keys made before SigV4 verification. */
+    @Column(length = 512)
+    private String secretKeyEncrypted;
+
     private boolean active;
 
     @ManyToOne(fetch = FetchType.LAZY)

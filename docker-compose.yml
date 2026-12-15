@@ -17,6 +17,9 @@ services:
       - ./minicloud-data/storage:/app/minicloud-data/storage
       - ./minicloud-data/lambda-tmp:/app/minicloud-data/lambda-tmp
       - ./minicloud-data/logs:/app/minicloud-data/logs
+      # JWT key, access-key master key and the first admin password; without this volume a
+      # rebuilt container would sign out every user and lose every access-key secret.
+      - ./minicloud-data/secrets:/app/minicloud-data/secrets
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/actuator/health"]
       interval: 30s
