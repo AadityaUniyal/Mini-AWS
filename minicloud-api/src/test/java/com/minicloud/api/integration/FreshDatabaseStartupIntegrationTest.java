@@ -5,9 +5,7 @@ import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.MigrationInfo;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.core.env.Environment;
-import org.springframework.test.context.TestPropertySource;
 
 import java.util.Arrays;
 import java.util.List;
@@ -17,24 +15,10 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * Boots the application against a brand-new, empty H2 database using the real
  * schema settings from application.properties: Flyway builds the schema and
- * Hibernate only validates it ({@code ddl-auto=validate}).
- *
- * The other integration tests override {@code ddl-auto} with {@code create-drop},
- * so they cannot catch a missing Flyway dependency or a migration that does not
- * match the entities. This test deliberately does NOT override {@code ddl-auto}.
+ * Hibernate only validates it ({@code ddl-auto=validate}). Startup itself is the
+ * main assertion: a missing table or a mismatched column fails the context.
  */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-@TestPropertySource(properties = {
-    "java.awt.headless=true",
-    "minicloud.system-tray.enabled=false",
-    "minicloud.h2.tcp.enabled=false",
-    "minicloud.execution.mode=LOCAL",
-    // A database name no other test uses, so the first boot always sees an empty schema.
-    "spring.datasource.url=jdbc:h2:mem:fresh-schema;DB_CLOSE_DELAY=-1",
-    "spring.datasource.username=sa",
-    "spring.datasource.password="
-})
-class FreshDatabaseStartupIntegrationTest {
+class FreshDatabaseStartupIntegrationTest extends FreshSchemaIntegrationTestSupport {
 
     @Autowired
     private Environment environment;

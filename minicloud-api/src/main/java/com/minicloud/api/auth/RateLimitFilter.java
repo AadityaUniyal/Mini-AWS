@@ -6,6 +6,7 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
@@ -22,8 +23,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 @Order(1)
 public class RateLimitFilter extends OncePerRequestFilter {
 
-    private static final int MAX_REQUESTS_PER_MINUTE = 120;
-    private static final int AUTH_MAX_REQUESTS_PER_MINUTE = 15;
+    @Value("${minicloud.rate-limit.api-requests-per-minute:120}")
+    private int maxRequestsPerMinute;
+
+    @Value("${minicloud.rate-limit.auth-requests-per-minute:15}")
+    private int authMaxRequestsPerMinute;
 
     private final Cache<String, AtomicInteger> requestCounts = Caffeine.newBuilder()
             .expireAfterWrite(Duration.ofMinutes(1))
@@ -36,7 +40,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
         String clientIp = getClientIp(request);
         String path = request.getRequestURI();
 
-        int limit = path.startsWith("/api/v1/auth/") ? AUTH_MAX_REQUESTS_PER_MINUTE : MAX_REQUESTS_PER_MINUTE;
+        int limit = path.startsWith("/api/v1/auth/") ? authMaxRequestsPerMinute : maxRequestsPerMinute;
         String key = clientIp + ":" + (path.startsWith("/api/v1/auth/") ? "auth" : "api");
 
         AtomicInteger count = requestCounts.get(key, k -> new AtomicInteger(0));
