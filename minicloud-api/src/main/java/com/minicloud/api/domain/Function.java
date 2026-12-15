@@ -80,6 +80,10 @@ public class Function {
     @Version
     private Long version;
 
-    public enum Runtime { JAVA, NODE, PYTHON, BASH, RUBY, GO, DOTNET }
+    /**
+     * RUBY, GO and DOTNET have no runtime implementation; they stay only so rows saved with them
+     * still load. New functions are checked against LambdaRuntimeFactory.supportedRuntimes().
+     */
+    public enum Runtime { JAVA, NODE, PYTHON, BASH, DOCKER, RUBY, GO, DOTNET }
     public enum FunctionStatus { ACTIVE, DISABLED, UPDATING, ERROR }
 }

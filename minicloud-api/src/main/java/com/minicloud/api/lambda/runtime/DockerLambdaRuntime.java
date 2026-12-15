@@ -1,20 +1,20 @@
 package com.minicloud.api.lambda.runtime;
 
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
-import java.io.File;
-import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
 
-@Slf4j
+/**
+ * Runs the function's handler as a shell command inside a throw-away {@code alpine} container,
+ * with memory, CPU and process limits and a read-only file system. The function's code file,
+ * if there is one, is mounted read-only at {@code /app/script}. With no handler the
+ * container just echoes the payload ({@code cat}).
+ */
 @Component
-public class DockerLambdaRuntime implements LambdaRuntime {
+public class DockerLambdaRuntime extends ProcessLambdaRuntime {
 
     @Override
     public boolean supports(String runtimeName) {
@@ -22,74 +22,23 @@ public class DockerLambdaRuntime implements LambdaRuntime {
     }
 
     @Override
-    public LambdaExecutionResult execute(LambdaExecutionSpec spec) {
-        long start = System.currentTimeMillis();
-        Path scriptPath = spec.getArtifactPath();
-        String containerName = "minicloud-fn-" + spec.getFunctionId().toString().substring(0, 8);
-        int memoryMb = Math.max(spec.getMemoryMb(), 128);
+    protected boolean needsArtifact() {
+        return false;
+    }
 
-        List<String> cmd = new ArrayList<>();
-        cmd.add("docker");
-        cmd.add("run");
-        cmd.add("--rm");
-        cmd.add("-i");
-        cmd.add("--name");
-        cmd.add(containerName);
-        cmd.add("--memory=" + memoryMb + "m");
-        cmd.add("--cpus=1");
-        cmd.add("--pids-limit=50");
-        cmd.add("--read-only");
-        cmd.add("--tmpfs");
-        cmd.add("/tmp:rw,noexec,nosuid,size=64m");
-
-        if (scriptPath != null && Files.exists(scriptPath)) {
+    @Override
+    protected List<String> command(Path artifact, LambdaExecutionSpec spec) {
+        String containerName = "minicloud-fn-" + (spec.getFunctionId() != null
+                ? spec.getFunctionId().toString().substring(0, 8) : Long.toHexString(System.nanoTime()));
+        List<String> cmd = new ArrayList<>(List.of("docker", "run", "--rm", "-i", "--name", containerName,
+                "--memory=" + Math.max(spec.getMemoryMb(), 128) + "m", "--cpus=1", "--pids-limit=50",
+                "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m"));
+        if (artifact != null && Files.exists(artifact)) {
             cmd.add("-v");
-            cmd.add(scriptPath.toAbsolutePath().toString() + ":/app/script:ro");
+            cmd.add(artifact.toAbsolutePath() + ":/app/script:ro");
         }
-
-        cmd.add("alpine");
-        cmd.add("sh");
-        cmd.add("-c");
-        cmd.add(spec.getHandler() != null ? spec.getHandler() : "cat");
-
-        ProcessBuilder pb = new ProcessBuilder(cmd);
-        try {
-            Process process = pb.start();
-
-            if (spec.getPayload() != null && !spec.getPayload().isBlank()) {
-                try (OutputStream os = process.getOutputStream()) {
-                    os.write(spec.getPayload().getBytes(StandardCharsets.UTF_8));
-                    os.flush();
-                }
-            }
-
-            int timeout = spec.getTimeoutSec() > 0 ? spec.getTimeoutSec() : 30;
-            boolean finished = process.waitFor(timeout, TimeUnit.SECONDS);
-            if (!finished) {
-                process.destroyForcibly();
-                return LambdaExecutionResult.builder()
-                        .timedOut(true)
-                        .exitCode(124)
-                        .stderr("Function execution timed out after " + timeout + " seconds")
-                        .durationMs(System.currentTimeMillis() - start)
-                        .build();
-            }
-
-            String stdout = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            String stderr = new String(process.getErrorStream().readAllBytes(), StandardCharsets.UTF_8);
-
-            return LambdaExecutionResult.builder()
-                    .exitCode(process.exitValue())
-                    .stdout(stdout)
-                    .stderr(stderr)
-                    .durationMs(System.currentTimeMillis() - start)
-                    .build();
-        } catch (Exception e) {
-            return LambdaExecutionResult.builder()
-                    .exitCode(1)
-                    .stderr("Docker lambda error: " + e.getMessage())
-                    .durationMs(System.currentTimeMillis() - start)
-                    .build();
-        }
+        cmd.addAll(List.of("alpine", "sh", "-c", spec.getHandler() != null && !spec.getHandler().isBlank()
+                ? spec.getHandler() : "cat"));
+        return cmd;
     }
 }

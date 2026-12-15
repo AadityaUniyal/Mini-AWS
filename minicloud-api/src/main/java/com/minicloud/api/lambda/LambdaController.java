@@ -34,6 +34,7 @@ public class LambdaController {
     private final com.minicloud.api.storage.S3TriggerService triggerService;
     private final S3LambdaTriggerRepository triggerRepository;
     private final UserRepository userRepository;
+    private final com.minicloud.api.lambda.runtime.LambdaRuntimeFactory runtimeFactory;
 
     public record CreateFunctionRequest(
             String name,
@@ -87,12 +88,13 @@ public class LambdaController {
         UUID userId = principal.getUserId();
         String accountId = principal.getAccountId();
 
-        Function.Runtime runtime;
-        try {
-            runtime = Function.Runtime.valueOf(req.runtime().toUpperCase());
-        } catch (Exception e) {
-            runtime = Function.Runtime.PYTHON;
+        // No runtime means Python; any other name must be one MiniCloud can really run.
+        String requested = req.runtime() == null || req.runtime().isBlank() ? "PYTHON" : req.runtime().trim().toUpperCase();
+        if (!runtimeFactory.supportedRuntimes().contains(requested)) {
+            throw new IllegalArgumentException("Runtime " + req.runtime() + " is not supported. Supported: "
+                    + runtimeFactory.supportedRuntimes());
         }
+        Function.Runtime runtime = Function.Runtime.valueOf(requested);
 
         Function fn = Function.builder()
                 .name(req.name())

@@ -7,6 +7,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import picocli.CommandLine;
 import picocli.CommandLine.Help.Ansi;
 
@@ -122,6 +125,40 @@ class CliAgainstRunningServerIntegrationTest extends FreshSchemaIntegrationTestS
         Run describe = cli("ec2", "describe", id, "--json");
         assertSucceeded(describe);
         assertEquals("TERMINATED", objectMapper.readTree(describe.out()).path("state").asText(), describe::toString);
+    }
+
+    @Test
+    void aJavaFunctionRunsWithItsInputExitCodeAndLargeOutput() throws Exception {
+        String name = "cli-java-" + UUID.randomUUID().toString().substring(0, 6);
+        String bucket = "cli-code-" + UUID.randomUUID().toString().substring(0, 6);
+        Path code = Files.writeString(workDir.resolve("Shout.java"), """
+                public class Shout {
+                    public static void main(String[] args) throws Exception {
+                        String input = new String(System.in.readAllBytes());
+                        System.out.println("z".repeat(300_000));
+                        System.out.println("input=" + input);
+                        System.exit(7);
+                    }
+                }
+                """);
+        assertSucceeded(cli("s3", "mb", bucket));
+        assertSucceeded(cli("lambda", "create", "--name", name, "--runtime", "JAVA", "--bucket", bucket,
+                "--code-file", code.toString()));
+
+        Run invoke = cli("lambda", "invoke", name, "--payload", "{\"n\":42}");
+        assertEquals(7, invoke.exitCode(), () -> invoke.toString().substring(0, Math.min(2000, invoke.toString().length())));
+        assertTrue(invoke.out().contains("input={\"n\":42}"), "the function's own output should come back");
+        assertTrue(invoke.out().contains("z".repeat(300_000)), "large output must not be cut off or hang");
+
+        assertSucceeded(cli("lambda", "delete", name));
+    }
+
+    @Test
+    void aRuntimeTheServerCannotRunIsRejected() throws Exception {
+        ResponseEntity<String> response = call(HttpMethod.POST, "/api/v1/lambda",
+                Map.of("name", "ruby-fn", "runtime", "RUBY", "s3Bucket", "b", "s3Key", "main.rb"), loginAsSeededAdmin());
+        assertEquals(HttpStatus.BAD_REQUEST, response.getStatusCode(), response.getBody());
+        assertTrue(response.getBody().contains("Supported: [JAVA, NODE, PYTHON, BASH, DOCKER]"), response.getBody());
     }
 
     @Test

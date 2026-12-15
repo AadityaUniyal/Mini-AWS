@@ -38,7 +38,7 @@ AWS and is not meant to run in production.
 | **EC2** | Instances move through a state machine (`PENDING → RUNNING → STOPPING → STOPPED → TERMINATED`). Each runs as a Docker `alpine` container when Docker is available, otherwise as a local process. You can run commands inside it. | `/api/v1/compute/instances` |
 | **S3** | Buckets and objects stored on disk with metadata in the database, byte-range downloads (HTTP 206), static website hosting | `/api/v1/storage`, `/api/v1/site` |
 | **S3 wire API** | A path-style subset of the real S3 XML API, authenticated with AWS Signature Version 4 | `/s3` |
-| **Lambda** | Functions in Python, Node.js or Java run as local processes (or a `DOCKER` runtime); can be triggered by S3 uploads | `/api/v1/lambda` |
+| **Lambda** | Functions in Python, Node.js, Java or Bash run as local processes (or in a container with the `DOCKER` runtime); any other runtime is rejected with `400`; can be triggered by S3 uploads | `/api/v1/lambda` |
 | **RDS** | Each "database instance" is a real H2 database server listening on its own TCP port | `/api/v1/rds` |
 | **VPC / networking** | VPCs, subnets with CIDR allocation, security groups, network ACLs, Route 53 style DNS records | `/api/v1/vpc`, `/api/v1/networking/nacls`, `/api/v1/route53` |
 | **SQS / SNS** | In-memory standard and FIFO queues, visibility timeouts, dead-letter queues, topic fan-out | `/api/v1/messaging` |

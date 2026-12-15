@@ -75,8 +75,12 @@ Keys and the first admin password are created on first start by `auth/ServerSecr
 
 ### Lambda (`lambda/`)
 - A function's code is a file in a bucket. `LambdaExecutionService` copies it to a temporary folder and runs
-  it with the matching runtime: `PythonLambdaRuntime`, `NodeLambdaRuntime`, `JavaLambdaRuntime` or
-  `DockerLambdaRuntime`. An unknown runtime name currently falls back to Python.
+  it with the matching runtime: `PythonLambdaRuntime`, `NodeLambdaRuntime`, `JavaLambdaRuntime`,
+  `BashLambdaRuntime` or `DockerLambdaRuntime`. Creating a function with any other runtime is rejected
+  with `400` and the list of supported runtimes; nothing falls back to Python.
+- All process runtimes share `ProcessLambdaRuntime`: it writes the payload to stdin and reads stdout and
+  stderr on their own threads while the process runs, so a function with a lot of output cannot fill the
+  pipe and hang. A function that runs past its timeout is killed and reported with exit code `124`.
 - The invocation succeeds only if the process exits with code `0`; stdout, stderr, duration and status are
   saved in `lambda_invocation_logs`.
 - `s3_lambda_triggers` links a bucket event (`OBJECT_CREATED`, `OBJECT_DELETED`) to a function. On upload,

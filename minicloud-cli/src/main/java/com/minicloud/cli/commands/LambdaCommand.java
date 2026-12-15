@@ -27,7 +27,8 @@ public class LambdaCommand {
     static final String BASE = "/api/v1/lambda";
     static final String TRIGGERS = "/api/v1/storage/triggers";
 
-    enum Runtime { PYTHON, NODE, JAVA, BASH, RUBY, GO, DOTNET }
+    /** The runtimes the server can run; it rejects anything else. */
+    enum Runtime { PYTHON, NODE, JAVA, BASH, DOCKER }
 
     @Command(name = "list", description = "List functions.")
     static class ListFunctions extends BaseCommand {

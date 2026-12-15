@@ -245,6 +245,8 @@ public class LambdaExecutionService {
     private String getDefaultCodeForRuntime(String runtime) {
         if ("NODE".equalsIgnoreCase(runtime)) {
             return "const fs = require('fs'); const input = fs.readFileSync(0, 'utf-8'); console.log(JSON.stringify({ message: 'Hello from Node Lambda!', input: input }));";
+        } else if ("BASH".equalsIgnoreCase(runtime)) {
+            return "input=$(cat)\necho \"{\\\"message\\\": \\\"Hello from Bash Lambda!\\\", \\\"inputBytes\\\": ${#input}}\"\n";
         } else if ("JAVA".equalsIgnoreCase(runtime)) {
             return "public class Main { public static void main(String[] args) { System.out.println(\"Hello from Java Lambda!\"); } }";
         }
