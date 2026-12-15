@@ -148,18 +148,21 @@ public class LambdaExecutionService {
             ).call();
 
             long durationMs = System.currentTimeMillis() - start;
-            InvocationResult result = new InvocationResult(res.stdout(), res.stderr(), res.exitCode(), durationMs, true);
+            // The function ran; it succeeded only if it exited 0. A crash used to be logged as SUCCESS.
+            boolean succeeded = res.exitCode() == 0;
+            InvocationResult result = new InvocationResult(res.stdout(), res.stderr(), res.exitCode(), durationMs, succeeded);
 
             persistCloudWatchLogs(fn, result.stdout(), result.stderr());
-            persistLog(fn, callerUserId, result.stdout(), result.stderr(), result.exitCode(), durationMs, "SUCCESS");
-            updateStats(fn, result.exitCode(), true);
+            persistLog(fn, callerUserId, result.stdout(), result.stderr(), result.exitCode(), durationMs,
+                    succeeded ? "SUCCESS" : "FAILED");
+            updateStats(fn, result.exitCode(), succeeded);
 
             String username = callerUserId != null
                     ? userRepository.findById(callerUserId).map(u -> u.getUsername()).orElse(callerUserId.toString())
                     : fn.getName();
             auditService.recordSuccess(username, "Lambda", "Invoke", functionName);
 
-            log.info("Lambda '{}' invoked successfully — exit={}, duration={}ms", functionName, result.exitCode(), durationMs);
+            log.info("Lambda '{}' finished: {} (exit={}, duration={}ms)", functionName, succeeded ? "SUCCESS" : "FAILED", result.exitCode(), durationMs);
             return result;
 
         } catch (CallNotPermittedException e) {

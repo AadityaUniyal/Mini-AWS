@@ -21,19 +21,32 @@ import java.util.List;
 public class MetricsController {
 
     private final MetricsService metricsService;
+    private final io.micrometer.core.instrument.MeterRegistry meterRegistry;
 
     @GetMapping("/metrics/current")
     @Operation(summary = "Get current live metrics (CPU, memory, requests)")
     public ResponseEntity<ApiResponse<Map<String, Object>>> getCurrentMetrics() {
         MetricsResponse m = metricsService.getSystemMetrics();
         Map<String, Object> data = new java.util.LinkedHashMap<>();
-        data.put("cpuUsage",         m.getCpuLoad());
-        data.put("heapUsedPercent",  m.getUsedHeapMb() > 0 ? Math.min(100.0, m.getUsedHeapMb() / 10.24) : 0);
-        data.put("totalRequests",    0);
-        data.put("gcPauseMs",        0);
-        data.put("activeThreads",    m.getActiveThreads());
-        data.put("uptimeSeconds",    m.getUptimeSeconds());
-        data.put("diskUsedGb",       m.getDiskUsedGb());
+        // Every value is read from the running JVM or the OS; none is a placeholder.
+        java.lang.management.MemoryUsage heap = java.lang.management.ManagementFactory.getMemoryMXBean().getHeapMemoryUsage();
+        long heapLimit = heap.getMax() > 0 ? heap.getMax() : heap.getCommitted();
+        long gcMillis = java.lang.management.ManagementFactory.getGarbageCollectorMXBeans().stream()
+                .mapToLong(gc -> Math.max(0, gc.getCollectionTime())).sum();
+        long requests = meterRegistry.find("http.server.requests").timers().stream()
+                .mapToLong(io.micrometer.core.instrument.Timer::count).sum();
+
+        data.put("cpuUsage",            m.getCpuLoad());
+        data.put("heapUsedPercent",     heapLimit > 0 ? 100.0 * heap.getUsed() / heapLimit : 0);
+        data.put("heapUsedMb",          heap.getUsed() / (1024 * 1024));
+        data.put("heapMaxMb",           heapLimit / (1024 * 1024));
+        data.put("systemMemoryUsedGb",  m.getUsedHeapMb() / 1024.0); // MetricsService reports host RAM in this field
+        data.put("totalRequests",       requests);
+        data.put("gcPauseMs",           gcMillis);                   // total time spent in GC since start
+        data.put("activeThreads",       m.getActiveThreads());
+        data.put("uptimeSeconds",       java.lang.management.ManagementFactory.getRuntimeMXBean().getUptime() / 1000);
+        data.put("hostUptimeSeconds",   (long) m.getUptimeSeconds());
+        data.put("diskUsedGb",          m.getDiskUsedGb());
         return ResponseEntity.ok(ApiResponse.ok(data));
     }
 
