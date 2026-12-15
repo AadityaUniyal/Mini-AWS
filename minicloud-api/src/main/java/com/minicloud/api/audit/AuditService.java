@@ -98,7 +98,7 @@ public class AuditService {
     public List<AuditLog> getRecentLogs() {
         try {
             UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
-            if (principal.getAccountId() != null && !principal.isRoot()) {
+            if (principal.getAccountId() != null) { // every account, root included, sees only its own
                 return auditLogRepository.findByAccountIdOrderByTimestampDesc(principal.getAccountId());
             }
         } catch (Exception ignored) {}

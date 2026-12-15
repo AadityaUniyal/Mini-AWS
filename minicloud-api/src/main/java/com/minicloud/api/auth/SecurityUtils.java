@@ -63,7 +63,8 @@ public final class SecurityUtils {
         Optional<UserPrincipal> optional = getOptionalPrincipal();
         if (optional.isPresent()) {
             UserPrincipal p = optional.get();
-            if (!p.isRoot() && p.getAccountId() != null && !p.getAccountId().equals(targetAccountId)) {
+            // Root means "owner of its own account", not "owner of every account".
+            if (p.getAccountId() != null && !p.getAccountId().equals(targetAccountId)) {
                 throw new AccessDeniedException("Access denied: You do not own resources in account " + targetAccountId);
             }
         }

@@ -29,7 +29,7 @@ public class TaskController {
     public ResponseEntity<ApiResponse<List<Task>>> getAllTasks() {
         try {
             UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
-            if (principal.getAccountId() != null && !principal.isRoot()) {
+            if (principal.getAccountId() != null) { // every account, root included, sees only its own
                 return ResponseEntity.ok(ApiResponse.ok(taskService.getTasksByAccountId(principal.getAccountId())));
             }
         } catch (Exception ignored) {}

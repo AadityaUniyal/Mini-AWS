@@ -30,15 +30,17 @@ import org.springframework.web.bind.annotation.*;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.time.LocalDateTime;
-import java.time.ZoneOffset;
+import java.time.Instant;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
- * AWS S3 Wire-Protocol Adapter.
- * Provides AWS CLI and AWS SDK drop-in compatibility using standard S3 REST endpoints and XML schemas.
- * Example usage:
+ * A path-style subset of the S3 REST/XML API, so the AWS CLI can be pointed at MiniCloud.
+ * Requests are authenticated with SigV4 (see JwtFilter), and every bucket operation is limited
+ * to buckets of the caller's own account. Example usage:
  *   aws --endpoint-url http://localhost:8080/s3 s3 ls
  *   aws --endpoint-url http://localhost:8080/s3 s3 mb s3://my-bucket
  *   aws --endpoint-url http://localhost:8080/s3 s3 cp file.txt s3://my-bucket/
@@ -59,6 +61,45 @@ public class AwsS3WireController {
     private final MimeTypeResolver mimeTypeResolver;
 
     private static final DateTimeFormatter ISO_FORMATTER = DateTimeFormatter.ISO_INSTANT;
+
+    /** An S3 error to send as XML, e.g. 403 AccessDenied. */
+    static class S3Error extends RuntimeException {
+        final HttpStatus status;
+        final String code;
+
+        S3Error(HttpStatus status, String code, String message) {
+            super(message);
+            this.status = status;
+            this.code = code;
+        }
+    }
+
+    @ExceptionHandler(S3Error.class)
+    ResponseEntity<String> s3Error(S3Error error) {
+        return ResponseEntity.status(error.status).contentType(MediaType.APPLICATION_XML)
+                .body("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>" + error.code + "</Code><Message>"
+                        + escapeXml(error.getMessage()) + "</Message></Error>");
+    }
+
+    /**
+     * Looks a bucket up by name and refuses it when it belongs to another account. Bucket names
+     * are global, so without this check any signed-in user could read or delete any bucket.
+     */
+    private Optional<Bucket> findOwnedBucket(String bucketName) {
+        Optional<Bucket> bucket = bucketRepository.findByName(bucketName);
+        bucket.ifPresent(b -> {
+            String callerAccount = SecurityUtils.getAuthenticatedPrincipal().getAccountId();
+            if (b.getAccountId() != null && callerAccount != null && !callerAccount.equals(b.getAccountId())) {
+                throw new S3Error(HttpStatus.FORBIDDEN, "AccessDenied", "Access Denied");
+            }
+        });
+        return bucket;
+    }
+
+    /** Timestamps are stored as server-local LocalDateTime values; S3 clients expect UTC. */
+    private static Instant toInstant(LocalDateTime time) {
+        return time != null ? time.atZone(ZoneId.systemDefault()).toInstant() : Instant.now();
+    }
 
     /**
      * List all buckets in AWS S3 XML format.
@@ -84,9 +125,7 @@ public class AwsS3WireController {
         xml.append("  <Buckets>\n");
 
         for (Bucket b : buckets) {
-            String createdIso = b.getCreatedAt() != null
-                    ? b.getCreatedAt().toInstant(ZoneOffset.UTC).toString()
-                    : ISO_FORMATTER.format(java.time.Instant.now());
+            String createdIso = ISO_FORMATTER.format(toInstant(b.getCreatedAt()));
             xml.append("    <Bucket>\n");
             xml.append("      <Name>").append(escapeXml(b.getName())).append("</Name>\n");
             xml.append("      <CreationDate>").append(createdIso).append("</CreationDate>\n");
@@ -111,7 +150,11 @@ public class AwsS3WireController {
         String accountId = principal.getAccountId() != null ? principal.getAccountId() : "123456789012";
         UUID userId = principal.getUserId() != null ? principal.getUserId() : UUID.fromString("00000000-0000-0000-0000-000000000001");
 
-        if (bucketRepository.findByName(bucketName).isEmpty()) {
+        Optional<Bucket> existing = bucketRepository.findByName(bucketName);
+        if (existing.isPresent() && existing.get().getAccountId() != null && !existing.get().getAccountId().equals(accountId)) {
+            throw new S3Error(HttpStatus.CONFLICT, "BucketAlreadyExists", "The requested bucket name is not available");
+        }
+        if (existing.isEmpty()) {
             try {
                 storageService.createBucketDirectory(accountId, bucketName);
             } catch (Exception e) {
@@ -140,7 +183,7 @@ public class AwsS3WireController {
     @RequestMapping(value = "/{bucketName}", method = RequestMethod.HEAD)
     @Operation(summary = "AWS S3 HeadBucket wire protocol")
     public ResponseEntity<Void> headBucket(@PathVariable String bucketName) {
-        if (bucketRepository.findByName(bucketName).isPresent()) {
+        if (findOwnedBucket(bucketName).isPresent()) {
             return ResponseEntity.ok().build();
         }
         return ResponseEntity.notFound().build();
@@ -153,8 +196,7 @@ public class AwsS3WireController {
     @Transactional
     @Operation(summary = "AWS S3 DeleteBucket wire protocol")
     public ResponseEntity<Void> deleteBucket(@PathVariable String bucketName) {
-        Bucket bucket = bucketRepository.findByName(bucketName)
-                .orElse(null);
+        Bucket bucket = findOwnedBucket(bucketName).orElse(null);
         if (bucket != null) {
             bucketRepository.delete(bucket);
             storageService.deleteBucketDirectory(bucket.getAccountId() != null ? bucket.getAccountId() : "default", bucketName);
@@ -173,8 +215,7 @@ public class AwsS3WireController {
             @RequestParam(required = false, defaultValue = "") String prefix,
             @RequestParam(name = "max-keys", required = false, defaultValue = "1000") int maxKeys) {
 
-        Bucket bucket = bucketRepository.findByName(bucketName)
-                .orElse(null);
+        Bucket bucket = findOwnedBucket(bucketName).orElse(null);
 
         if (bucket == null) {
             String errorXml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -203,9 +244,7 @@ public class AwsS3WireController {
         xml.append("  <IsTruncated>false</IsTruncated>\n");
 
         for (StorageObject obj : objects) {
-            String isoDate = obj.getLastModified() != null
-                    ? obj.getLastModified().toInstant(ZoneOffset.UTC).toString()
-                    : ISO_FORMATTER.format(java.time.Instant.now());
+            String isoDate = ISO_FORMATTER.format(toInstant(obj.getLastModified()));
             String etag = obj.getEtag() != null ? obj.getEtag() : "d41d8cd98f00b204e9800998ecf8427e";
             if (!etag.startsWith("\"")) {
                 etag = "\"" + etag + "\"";
@@ -242,7 +281,7 @@ public class AwsS3WireController {
         String accountId = principal.getAccountId() != null ? principal.getAccountId() : "123456789012";
         UUID userId = principal.getUserId() != null ? principal.getUserId() : UUID.fromString("00000000-0000-0000-0000-000000000001");
 
-        Bucket bucket = bucketRepository.findByName(bucketName)
+        Bucket bucket = findOwnedBucket(bucketName)
                 .orElseGet(() -> {
                     try {
                         storageService.createBucketDirectory(accountId, bucketName);
@@ -322,7 +361,7 @@ public class AwsS3WireController {
             @RequestHeader(value = "Range", required = false) String rangeHeader) {
 
         final String normalizedKey = objectKey.startsWith("/") ? objectKey.substring(1) : objectKey;
-        Bucket bucket = bucketRepository.findByName(bucketName).orElse(null);
+        Bucket bucket = findOwnedBucket(bucketName).orElse(null);
         if (bucket == null) {
             return ResponseEntity.notFound().build();
         }
@@ -337,6 +376,7 @@ public class AwsS3WireController {
             HttpHeaders headers = new HttpHeaders();
             headers.set("ETag", "\"" + obj.getEtag() + "\"");
             headers.set("Accept-Ranges", "bytes");
+            headers.setLastModified(toInstant(obj.getLastModified()));
             headers.setContentType(MediaType.parseMediaType(obj.getContentType() != null ? obj.getContentType() : "application/octet-stream"));
 
             // RFC 7233 Range streaming (e.g. bytes=0-499 or bytes=500-)
@@ -387,7 +427,7 @@ public class AwsS3WireController {
             @PathVariable String objectKey) {
 
         final String normalizedKey = objectKey.startsWith("/") ? objectKey.substring(1) : objectKey;
-        Bucket bucket = bucketRepository.findByName(bucketName).orElse(null);
+        Bucket bucket = findOwnedBucket(bucketName).orElse(null);
         if (bucket == null) return ResponseEntity.notFound().build();
 
         StorageObject obj = objectRepository.findByBucketIdAndObjectKey(bucket.getId(), normalizedKey).orElse(null);
@@ -396,6 +436,8 @@ public class AwsS3WireController {
         HttpHeaders headers = new HttpHeaders();
         headers.set("ETag", "\"" + obj.getEtag() + "\"");
         headers.setContentLength(obj.getSizeBytes());
+        headers.setLastModified(toInstant(obj.getLastModified()));
+        headers.set("Accept-Ranges", "bytes");
         headers.setContentType(MediaType.parseMediaType(obj.getContentType() != null ? obj.getContentType() : "application/octet-stream"));
         return new ResponseEntity<>(headers, HttpStatus.OK);
     }
@@ -411,7 +453,7 @@ public class AwsS3WireController {
             @PathVariable String objectKey) {
 
         final String normalizedKey = objectKey.startsWith("/") ? objectKey.substring(1) : objectKey;
-        Bucket bucket = bucketRepository.findByName(bucketName).orElse(null);
+        Bucket bucket = findOwnedBucket(bucketName).orElse(null);
         if (bucket != null) {
             StorageObject obj = objectRepository.findByBucketIdAndObjectKey(bucket.getId(), normalizedKey).orElse(null);
             if (obj != null) {
