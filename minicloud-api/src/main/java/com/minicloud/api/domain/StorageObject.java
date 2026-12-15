@@ -2,6 +2,8 @@ package com.minicloud.api.domain;
 
 import jakarta.persistence.*;
 import lombok.*;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
 import org.springframework.data.annotation.CreatedDate;
 import org.springframework.data.annotation.LastModifiedDate;
 import org.springframework.data.jpa.domain.support.AuditingEntityListener;
@@ -34,7 +36,11 @@ public class StorageObject {
     private String etag;
     private String localPath;
 
-    @Lob
+    // Binary column, not @Lob: the migrations declare BYTEA, which is bytea on PostgreSQL and
+    // BINARY VARYING on H2. @Lob would expect BLOB on H2 but an oid large object on PostgreSQL.
+    // Length matches spring.servlet.multipart.max-file-size (100MB).
+    @JdbcTypeCode(SqlTypes.VARBINARY)
+    @Column(length = 100 * 1024 * 1024)
     private byte[] content; // Fallback / small objects
 
     @Builder.Default
