@@ -1,7 +1,6 @@
 package com.minicloud.api.lambda;
 
 import com.minicloud.api.audit.AuditService;
-import com.minicloud.api.compute.ProcessManager;
 import com.minicloud.api.domain.Function;
 import com.minicloud.api.domain.FunctionRepository;
 import com.minicloud.api.domain.LambdaInvocationLog;
@@ -35,6 +34,7 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.regex.Pattern;
 
 @Slf4j
 @Service
@@ -43,7 +43,6 @@ public class LambdaExecutionService {
 
     private final FunctionRepository functionRepository;
     private final LambdaInvocationLogRepository logRepository;
-    private final ProcessManager processManager;
     private final AuditService auditService;
     private final UserRepository userRepository;
     private final LogService logService;
@@ -55,10 +54,13 @@ public class LambdaExecutionService {
     @Value("${minicloud.lambda.tmp-dir:./minicloud-data/lambda-tmp}")
     private String lambdaTmpDir;
 
+    private static final Pattern SIMPLE_FILE_NAME = Pattern.compile("[A-Za-z0-9._-]{1,128}");
+
     private Path lambdaTmpRoot;
     private final Map<String, Semaphore> accountSemaphores = new ConcurrentHashMap<>();
 
-    private CircuitBreaker lambdaCircuitBreaker;
+    /** One breaker per function: one function that keeps timing out must not block the others. */
+    private CircuitBreakerRegistry circuitBreakers;
     private Retry lambdaRetry;
 
     public record InvocationResult(
@@ -91,7 +93,7 @@ public class LambdaExecutionService {
                 .slidingWindowSize(10)
                 .minimumNumberOfCalls(5)
                 .build();
-        this.lambdaCircuitBreaker = CircuitBreakerRegistry.of(cbConfig).circuitBreaker("lambdaExecution");
+        this.circuitBreakers = CircuitBreakerRegistry.of(cbConfig);
 
         RetryConfig retryConfig = RetryConfig.custom()
                 .maxAttempts(2)
@@ -137,10 +139,15 @@ public class LambdaExecutionService {
 
             LambdaRuntime runtime = runtimeFactory.getRuntime(spec.getRuntime());
 
+            CircuitBreaker breaker = circuitBreakers.circuitBreaker("lambda-" + fn.getId());
+            String[] isolation = {"PROCESS"};
             InvocationResult res = CircuitBreaker.decorateCallable(
-                lambdaCircuitBreaker,
+                breaker,
                 Retry.decorateCallable(lambdaRetry, () -> {
                     LambdaExecutionResult lr = runtime.execute(spec);
+                    if (lr.getIsolation() != null) {
+                        isolation[0] = lr.getIsolation();
+                    }
                     if (!lr.isSuccess() && lr.isTimedOut()) {
                         throw new TimeoutException("Function timed out after " + spec.getTimeoutSec() + "s");
                     }
@@ -163,7 +170,8 @@ public class LambdaExecutionService {
                     : fn.getName();
             auditService.recordSuccess(username, "Lambda", "Invoke", functionName);
 
-            log.info("Lambda '{}' finished: {} (exit={}, duration={}ms)", functionName, succeeded ? "SUCCESS" : "FAILED", result.exitCode(), durationMs);
+            log.info("Lambda '{}' finished: {} (exit={}, duration={}ms, isolation={})", functionName,
+                    succeeded ? "SUCCESS" : "FAILED", result.exitCode(), durationMs, isolation[0]);
             return result;
 
         } catch (CallNotPermittedException e) {
@@ -210,9 +218,11 @@ public class LambdaExecutionService {
         }
         Files.createDirectories(tmpDir);
 
+        // The handler is a file name only for the interpreted runtimes; for DOCKER it is a shell
+        // command, which is no file name at all (Windows refuses its quotes and spaces).
         String artifactName = fn.getS3Key() != null
                 ? Path.of(fn.getS3Key()).getFileName().toString()
-                : (fn.getHandler() != null && !fn.getHandler().isBlank() ? fn.getHandler() : "index.py");
+                : (fn.getHandler() != null && SIMPLE_FILE_NAME.matcher(fn.getHandler()).matches() ? fn.getHandler() : "index.py");
 
         Path dest = tmpDir.resolve(artifactName).normalize();
         if (!dest.startsWith(tmpDir)) {

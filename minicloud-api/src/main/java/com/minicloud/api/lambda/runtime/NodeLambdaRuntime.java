@@ -18,4 +18,14 @@ public class NodeLambdaRuntime extends ProcessLambdaRuntime {
     protected List<String> command(Path artifact, LambdaExecutionSpec spec) {
         return List.of("node", artifact.toAbsolutePath().toString());
     }
+
+    @Override
+    protected String containerImage() {
+        return "node:20-alpine";
+    }
+
+    @Override
+    protected List<String> containerCommand(String fileName, LambdaExecutionSpec spec) {
+        return List.of("node", TASK_DIR + "/" + fileName);
+    }
 }

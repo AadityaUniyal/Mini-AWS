@@ -36,6 +36,15 @@ jobs:
         distribution: 'temurin'
         cache: maven
 
+    # The runner has a Docker daemon, so the Docker tests (instances as containers, functions in
+    # language images) run here. Pulling the images first keeps pull time out of the test timeouts.
+    - name: Pull images for the Docker tests
+      run: |
+        for image in alpine:3.20 python:3.12-alpine node:20-alpine bash:5.2 eclipse-temurin:17-jdk-alpine; do
+          docker pull --quiet "$image" &
+        done
+        wait
+
     - name: Build and Test with Maven
       run: |
         chmod +x mvnw

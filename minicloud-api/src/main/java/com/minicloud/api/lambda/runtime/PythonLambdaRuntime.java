@@ -20,4 +20,14 @@ public class PythonLambdaRuntime extends ProcessLambdaRuntime {
     protected List<String> command(Path artifact, LambdaExecutionSpec spec) {
         return List.of(WINDOWS ? "python" : "python3", artifact.toAbsolutePath().toString());
     }
+
+    @Override
+    protected String containerImage() {
+        return "python:3.12-alpine";
+    }
+
+    @Override
+    protected List<String> containerCommand(String fileName, LambdaExecutionSpec spec) {
+        return List.of("python", "-u", TASK_DIR + "/" + fileName);
+    }
 }

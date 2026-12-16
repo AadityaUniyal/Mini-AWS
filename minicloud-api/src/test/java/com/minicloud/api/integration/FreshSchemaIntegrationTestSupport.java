@@ -51,21 +51,25 @@ abstract class FreshSchemaIntegrationTestSupport {
     @Autowired
     protected ObjectMapper objectMapper;
 
-    /** One JWT for the whole run: the shared context means the same seeded admin everywhere. */
-    private static String adminToken;
+    /**
+     * One JWT per server for the whole run. Keyed by the server's address: a subclass with its own
+     * database boots its own context, where the other context's admin is an unknown user.
+     */
+    private static final Map<String, String> adminTokens = new java.util.concurrent.ConcurrentHashMap<>();
 
     /** Logs in as the admin that DataSeeder creates and returns JSON + bearer headers. */
     protected HttpHeaders loginAsSeededAdmin() throws Exception {
-        if (adminToken == null) {
+        String server = restTemplate.getRootUri();
+        if (!adminTokens.containsKey(server)) {
             ResponseEntity<String> login = restTemplate.postForEntity("/api/v1/auth/login",
                     Map.of("username", "admin", "password", "admin123"), String.class);
             assertEquals(HttpStatus.OK, login.getStatusCode(), login.getBody());
 
             String token = json(login).path("data").path("token").asText();
             assertFalse(token.isBlank(), "Login response should carry data.token");
-            adminToken = token;
+            adminTokens.put(server, token);
         }
-        String token = adminToken;
+        String token = adminTokens.get(server);
 
         HttpHeaders headers = new HttpHeaders();
         headers.setBearerAuth(token);

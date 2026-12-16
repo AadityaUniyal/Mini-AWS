@@ -19,4 +19,14 @@ public class BashLambdaRuntime extends ProcessLambdaRuntime {
         // Forward slashes, so a Windows path also works for Git Bash.
         return List.of("bash", artifact.toAbsolutePath().toString().replace('\\', '/'));
     }
+
+    @Override
+    protected String containerImage() {
+        return "bash:5.2";
+    }
+
+    @Override
+    protected List<String> containerCommand(String fileName, LambdaExecutionSpec spec) {
+        return List.of("bash", TASK_DIR + "/" + fileName);
+    }
 }

@@ -15,6 +15,8 @@ public class LambdaExecutionResult {
     private String stderr;
     private long durationMs;
     private boolean timedOut;
+    /** CONTAINER or PROCESS: how the function was isolated. */
+    private String isolation;
 
     public boolean isSuccess() {
         return exitCode == 0 && !timedOut;

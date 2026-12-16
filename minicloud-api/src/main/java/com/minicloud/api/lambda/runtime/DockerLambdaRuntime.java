@@ -4,17 +4,18 @@ import org.springframework.stereotype.Component;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Runs the function's handler as a shell command inside a throw-away {@code alpine} container,
- * with memory, CPU and process limits and a read-only file system. The function's code file,
- * if there is one, is mounted read-only at {@code /app/script}. With no handler the
- * container just echoes the payload ({@code cat}).
+ * The DOCKER runtime: runs the function's handler as a shell command inside a throw-away
+ * {@code alpine} container, with the same limits as every isolated function (see
+ * {@link ProcessLambdaRuntime}). The function's code file, if there is one, is mounted read-only
+ * at {@code /app/script}. With no handler the container just echoes the payload ({@code cat}).
  */
 @Component
 public class DockerLambdaRuntime extends ProcessLambdaRuntime {
+
+    static final String IMAGE = "alpine:3.20";
 
     @Override
     public boolean supports(String runtimeName) {
@@ -27,18 +28,31 @@ public class DockerLambdaRuntime extends ProcessLambdaRuntime {
     }
 
     @Override
-    protected List<String> command(Path artifact, LambdaExecutionSpec spec) {
-        String containerName = "minicloud-fn-" + (spec.getFunctionId() != null
-                ? spec.getFunctionId().toString().substring(0, 8) : Long.toHexString(System.nanoTime()));
-        List<String> cmd = new ArrayList<>(List.of("docker", "run", "--rm", "-i", "--name", containerName,
-                "--memory=" + Math.max(spec.getMemoryMb(), 128) + "m", "--cpus=1", "--pids-limit=50",
-                "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m"));
-        if (artifact != null && Files.exists(artifact)) {
-            cmd.add("-v");
-            cmd.add(artifact.toAbsolutePath() + ":/app/script:ro");
+    protected boolean alwaysContainer() {
+        return true;
+    }
+
+    @Override
+    protected String containerImage() {
+        return IMAGE;
+    }
+
+    @Override
+    protected List<String> mountArgs(Path artifact) {
+        if (artifact == null || !Files.exists(artifact)) {
+            return List.of();
         }
-        cmd.addAll(List.of("alpine", "sh", "-c", spec.getHandler() != null && !spec.getHandler().isBlank()
-                ? spec.getHandler() : "cat"));
-        return cmd;
+        return List.of("--mount", "type=bind,source=" + artifact.toAbsolutePath() + ",target=/app/script,readonly");
+    }
+
+    @Override
+    protected List<String> containerCommand(String fileName, LambdaExecutionSpec spec) {
+        return List.of("sh", "-c", spec.getHandler() != null && !spec.getHandler().isBlank() ? spec.getHandler() : "cat");
+    }
+
+    /** Never used: this runtime always runs in a container. */
+    @Override
+    protected List<String> command(Path artifact, LambdaExecutionSpec spec) {
+        throw new UnsupportedOperationException("The DOCKER runtime only runs in a container");
     }
 }
