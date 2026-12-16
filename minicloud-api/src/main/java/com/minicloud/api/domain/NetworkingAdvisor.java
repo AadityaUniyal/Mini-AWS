@@ -1,11 +1,12 @@
 package com.minicloud.api.domain;
 
+import com.minicloud.api.route.CidrMatcher;
 import org.springframework.stereotype.Component;
 
 import java.util.Random;
 
 /**
- * NetworkingAdvisor — VPC simulate subnet/IP assignment and SG evaluation.
+ * NetworkingAdvisor: instance IP assignment and security group evaluation.
  */
 @Component
 public class NetworkingAdvisor {
@@ -20,14 +21,18 @@ public class NetworkingAdvisor {
         return "54.210." + random.nextInt(255) + "." + random.nextInt(255);
     }
 
-    public boolean isIngressAllowed(SecurityGroup sg, int port, SecurityGroupRule.Protocol protocol, String sourceRange) {
-        // Standard rule: if no SG, permit nothing (or everything? MiniCloud defaults to permitting unmanaged)
+    /**
+     * Security groups are allow-lists: traffic is let in only when some ingress rule covers its
+     * protocol, port and source address. A resource without a security group is not filtered.
+     *
+     * @param sourceIp the client's address; a rule's CIDR must contain it
+     */
+    public boolean isIngressAllowed(SecurityGroup sg, int port, SecurityGroupRule.Protocol protocol, String sourceIp) {
         if (sg == null) return true;
-
-        // Simple evaluation: check if any ingress rule matches
         return sg.getRules().stream()
                 .filter(r -> r.getType() == SecurityGroupRule.RuleType.INGRESS)
                 .filter(r -> r.getProtocol() == protocol || r.getProtocol() == SecurityGroupRule.Protocol.ALL)
-                .anyMatch(r -> (port >= r.getFromPort() && port <= r.getToPort()) || r.getFromPort() == -1);
+                .filter(r -> r.getFromPort() == -1 || (port >= r.getFromPort() && port <= r.getToPort()))
+                .anyMatch(r -> CidrMatcher.matches(r.getCidrIp() == null ? "0.0.0.0/0" : r.getCidrIp(), sourceIp));
     }
 }

@@ -33,6 +33,7 @@ public class IamService {
     private final PasswordEncoder passwordEncoder;
     private final com.minicloud.api.audit.AuditService auditService;
     private final com.minicloud.api.auth.SecretCipher secretCipher;
+    private final PolicyEvaluator policyEvaluator;
 
     private static final DateTimeFormatter FMT = DateTimeFormatter.ISO_LOCAL_DATE_TIME;
 
@@ -90,7 +91,8 @@ public class IamService {
         Set<Policy> attachedPolicies = new HashSet<>();
         if (request.getPolicies() != null) {
             for (String policyName : request.getPolicies()) {
-                policyRepository.findByName(policyName).ifPresent(attachedPolicies::add);
+                attachedPolicies.add(policyRepository.findByName(policyName)
+                        .orElseThrow(() -> new IllegalArgumentException("Unknown policy: " + policyName)));
             }
         }
 
@@ -196,6 +198,8 @@ public class IamService {
                 .orElseThrow(() -> new RuntimeException("User not found"));
 
         UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
+        // An admin may revoke keys of users in its own account only.
+        SecurityUtils.validateAccountOwnership(key.getUser().getAccountId());
         if (!key.getUser().getId().equals(user.getId()) && !SecurityUtils.isRootOrAdmin()) {
             throw new AccessDeniedException("Access denied to revoke key");
         }
@@ -242,9 +246,12 @@ public class IamService {
     @Transactional
     public void updateInlinePolicy(String username, String document) {
         User user = userRepository.findByUsername(username)
-                .orElseThrow(() -> new RuntimeException("User not found: " + username));
+                .orElseThrow(() -> new com.minicloud.api.exception.ResourceNotFoundException("User not found: " + username));
         SecurityUtils.validateAccountOwnership(user.getAccountId());
-        user.setInlinePolicy(document);
+        if (document != null && !document.isBlank()) {
+            policyEvaluator.validate(document);   // 400 for a policy the evaluator would not understand
+        }
+        user.setInlinePolicy(document == null || document.isBlank() ? null : document);
         userRepository.save(user);
     }
 
