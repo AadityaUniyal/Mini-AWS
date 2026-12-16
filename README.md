@@ -172,7 +172,7 @@ to use another one. Images are pulled the first time they are needed.
   `127.0.0.1` port, returned as `hostPort`. The runtime is recorded per instance, so an instance launched
   in Docker is always stopped, checked and terminated in Docker.
 - **Lambda functions** run as `docker run --rm -i` in `python:3.12-alpine`, `node:20-alpine`, `bash:5.2`
-  or `eclipse-temurin:17-jdk-alpine`, with the code's folder mounted read-only at `/var/task`, a read-only
+  or `eclipse-temurin:17-jdk-alpine` (on Linux as the code's owner, not root), with the code's folder mounted read-only at `/var/task`, a read-only
   root, `/tmp` as the only writable place, no network, all capabilities dropped, and memory, CPU and
   process limits. A function that times out has its container removed.
 

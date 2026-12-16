@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -141,6 +142,9 @@ public abstract class ProcessLambdaRuntime implements LambdaRuntime {
                 "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges"));
         args.addAll(mountArgs(artifact));
+        // Run as the owner of the code, not as root: with every capability dropped, root could not
+        // read a private (700) code folder anyway, and an unprivileged user is the safer default.
+        ownerOf(artifact).ifPresent(user -> args.addAll(List.of("--user", user)));
 
         Map<String, String> passed = new LinkedHashMap<>();
         if (spec.getEnvironmentVars() != null) {
@@ -161,6 +165,18 @@ public abstract class ProcessLambdaRuntime implements LambdaRuntime {
         // Killing the docker client does not stop the container: remove it by name on a timeout.
         Runnable cleanup = () -> docker.run(Duration.ofSeconds(20), "rm", "-f", name);
         return run(builder, spec, start, cleanup, LambdaIsolation.CONTAINER);
+    }
+
+    /** "uid:gid" of the code file on POSIX systems; empty on Windows, where mounts belong to root. */
+    static Optional<String> ownerOf(Path artifact) {
+        if (artifact == null || !Files.exists(artifact)) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(Files.getAttribute(artifact, "unix:uid") + ":" + Files.getAttribute(artifact, "unix:gid"));
+        } catch (UnsupportedOperationException | IllegalArgumentException | IOException e) {
+            return Optional.empty();
+        }
     }
 
     private LambdaExecutionResult run(ProcessBuilder builder, LambdaExecutionSpec spec, long start,

@@ -134,6 +134,7 @@ Keys and the first admin password are created on first start by `auth/ServerSecr
   pipe and hang. A function that runs past its timeout is killed and reported with exit code `124`.
 - `LambdaIsolation` (`minicloud.lambda.isolation`: `AUTO`, `DOCKER`, `PROCESS`) decides whether the same
   runtimes run in containers. In a container the code's folder is mounted read-only at `/var/task`, the
+  function runs as the owner of its code rather than root (on Linux), the
   root is read-only with a small `/tmp`, there is no network, all capabilities are dropped, and memory,
   CPU and process count are limited. Environment variables are passed as `-e NAME` with the value in the
   docker client's environment, so they never appear on a command line. On a timeout the container is
