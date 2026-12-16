@@ -38,17 +38,15 @@ public class RdsController {
     @GetMapping({"", "/instances"})
     @Operation(summary = "List all RDS database instances for current account")
     public ResponseEntity<ApiResponse<List<RdsResponse>>> listAll() {
-        UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
-        if (principal.getAccountId() != null) {
-            return ResponseEntity.ok(ApiResponse.ok(rdsService.listInstancesForAccount(principal.getAccountId())));
-        }
-        return ResponseEntity.ok(ApiResponse.ok(rdsService.listInstances(principal.getUserId())));
+        String accountId = SecurityUtils.getAuthenticatedAccountId();
+        return ResponseEntity.ok(ApiResponse.ok(rdsService.listInstancesForAccount(accountId)));
     }
 
     @GetMapping({"/user/{userId}", "/instances/user/{userId}"})
-    @Operation(summary = "List RDS instances by user ID")
+    @Operation(summary = "List the RDS instances a user of your account created")
     public ResponseEntity<ApiResponse<List<RdsResponse>>> list(@PathVariable UUID userId) {
-        return ResponseEntity.ok(ApiResponse.ok(rdsService.listInstances(userId)));
+        String accountId = SecurityUtils.getAuthenticatedAccountId();
+        return ResponseEntity.ok(ApiResponse.ok(rdsService.listInstancesForUser(accountId, userId)));
     }
 
     @PostMapping

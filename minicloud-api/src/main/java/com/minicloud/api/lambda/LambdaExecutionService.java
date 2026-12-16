@@ -7,6 +7,7 @@ import com.minicloud.api.domain.FunctionRepository;
 import com.minicloud.api.domain.LambdaInvocationLog;
 import com.minicloud.api.domain.LambdaInvocationLogRepository;
 import com.minicloud.api.domain.UserRepository;
+import com.minicloud.api.exception.ResourceNotFoundException;
 import com.minicloud.api.lambda.runtime.LambdaExecutionResult;
 import com.minicloud.api.lambda.runtime.LambdaExecutionSpec;
 import com.minicloud.api.lambda.runtime.LambdaRuntime;
@@ -100,18 +101,18 @@ public class LambdaExecutionService {
         this.lambdaRetry = RetryRegistry.of(retryConfig).retry("lambdaExecution");
     }
 
-    public InvocationResult invoke(String functionName, String payload, UUID callerUserId) {
+    /** Runs {@code accountId}'s function {@code functionName}; names are unique only per account. */
+    public InvocationResult invoke(String accountId, String functionName, String payload, UUID callerUserId) {
         long start = System.currentTimeMillis();
 
-        Function fn = functionRepository.findByName(functionName)
-                .orElseThrow(() -> new IllegalArgumentException("Function not found: " + functionName));
+        Function fn = functionRepository.findByAccountIdAndName(accountId, functionName)
+                .orElseThrow(() -> new ResourceNotFoundException("Function not found: " + functionName));
 
         if (fn.getStatus() == Function.FunctionStatus.DISABLED) {
             // Non-zero like every other refusal here; 0 made the HTTP trigger answer 200 as if it ran.
             return InvocationResult.error("Function '" + functionName + "' is DISABLED.", -1);
         }
 
-        String accountId = fn.getAccountId() != null ? fn.getAccountId() : "default";
         Semaphore semaphore = accountSemaphores.computeIfAbsent(accountId, k -> new Semaphore(50));
 
         if (!semaphore.tryAcquire()) {

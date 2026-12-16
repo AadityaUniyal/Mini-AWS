@@ -102,7 +102,9 @@ public class LambdaController {
                 .userId(userId)
                 .accountId(accountId)
                 .runtime(runtime)
-                .handler(req.handler())
+                // handler is NOT NULL in the table; a missing one used to surface as a raw SQL error
+                .handler(req.handler() == null || req.handler().isBlank()
+                        ? (runtime == Function.Runtime.JAVA ? "Main" : "main") : req.handler())
                 .s3Bucket(req.s3Bucket())
                 .s3Key(req.s3Key())
                 .memoryMb(req.memoryMb() > 0 ? req.memoryMb() : 128)
@@ -124,9 +126,8 @@ public class LambdaController {
     @Operation(summary = "List all serverless functions for current account")
     public ResponseEntity<Map<String, Object>> listFunctions() {
         UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
-        List<FunctionResponse> list = managementService.listAll()
+        List<FunctionResponse> list = managementService.listForAccount(principal.getAccountId())
                 .stream()
-                .filter(f -> principal.getAccountId() == null || principal.getAccountId().equals(f.getAccountId()))
                 .map(this::toResponse).collect(Collectors.toList());
         return ResponseEntity.ok(Map.of("data", list));
     }
@@ -213,7 +214,8 @@ public class LambdaController {
     // ─────────────── INVOCATION ─────────────────────────────────────────────
 
     @PostMapping("/invoke/{name}")
-    @Operation(summary = "Invoke a function by name (public HTTP trigger)")
+    @SecurityRequirement(name = "BearerAuth")
+    @Operation(summary = "Invoke one of your functions by name; the body is its stdin")
     public ResponseEntity<String> invoke(
             @PathVariable String name,
             @RequestBody(required = false) String payload) {
@@ -222,8 +224,10 @@ public class LambdaController {
             return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body("Payload exceeds 1MB limit");
         }
 
+        UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
         log.info("HTTP trigger for function '{}'", name);
-        LambdaExecutionService.InvocationResult result = executionService.invoke(name, payload, null);
+        LambdaExecutionService.InvocationResult result =
+                executionService.invoke(principal.getAccountId(), name, payload, principal.getUserId());
 
         HttpStatus status = result.exitCode() == 0 ? HttpStatus.OK : HttpStatus.INTERNAL_SERVER_ERROR;
         String body = result.stdout().isBlank() ? result.stderr() : result.stdout();
@@ -245,7 +249,8 @@ public class LambdaController {
         Function fn = managementService.getByName(name);
         SecurityUtils.validateAccountOwnership(fn.getAccountId());
 
-        LambdaExecutionService.InvocationResult result = executionService.invoke(name, payload, principal.getUserId());
+        LambdaExecutionService.InvocationResult result =
+                executionService.invoke(fn.getAccountId(), name, payload, principal.getUserId());
 
         HttpStatus status = result.success() ? HttpStatus.OK : HttpStatus.INTERNAL_SERVER_ERROR;
         return ResponseEntity.status(status).body(Map.of(

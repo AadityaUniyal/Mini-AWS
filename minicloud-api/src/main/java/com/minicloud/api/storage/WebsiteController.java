@@ -1,6 +1,9 @@
 package com.minicloud.api.storage;
 
+import com.minicloud.api.auth.SecurityUtils;
 import com.minicloud.api.domain.*;
+import com.minicloud.api.dto.ApiResponse;
+import com.minicloud.api.exception.ResourceNotFoundException;
 import com.minicloud.api.storage.MimeTypeResolver;
 import com.minicloud.api.storage.StorageService;
 import io.swagger.v3.oas.annotations.Operation;
@@ -12,6 +15,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.io.InputStream;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -29,18 +33,16 @@ public class WebsiteController {
 
     @PutMapping("/{bucketName}/config")
     @Operation(summary = "Enable or update static website config on a bucket")
-    public ResponseEntity<String> configureWebsite(
+    public ResponseEntity<ApiResponse<Map<String, Object>>> configureWebsite(
             @PathVariable String bucketName,
             @RequestParam(defaultValue = "index.html") String indexDoc,
             @RequestParam(defaultValue = "error.html") String errorDoc,
-            @RequestParam(defaultValue = "false") boolean spaMode,
-            @RequestParam(required = false) UUID userId) {
+            @RequestParam(defaultValue = "false") boolean spaMode) {
 
-        Optional<Bucket> opt = (userId != null)
-                ? bucketRepository.findByUserIdAndName(userId, bucketName)
-                : bucketRepository.findByName(bucketName);
-
-        Bucket bucket = opt.orElseThrow(() -> new RuntimeException("Bucket not found: " + bucketName));
+        // Turning website hosting on publishes the bucket, so only its owner may do it.
+        Bucket bucket = bucketRepository.findByName(bucketName)
+                .orElseThrow(() -> new ResourceNotFoundException("Bucket not found: " + bucketName));
+        SecurityUtils.validateAccountOwnership(bucket.getAccountId());
 
         bucket.setWebsiteEnabled(true);
         bucket.setIndexDocument(indexDoc);
@@ -48,11 +50,16 @@ public class WebsiteController {
         bucket.setSpaMode(spaMode);
         bucketRepository.save(bucket);
 
-        return ResponseEntity.ok("Website enabled!");
+        return ResponseEntity.ok(ApiResponse.ok("Website enabled", Map.of(
+                "bucket", bucket.getName(),
+                "url", "/api/v1/site/" + bucket.getName() + "/",
+                "indexDocument", indexDoc,
+                "errorDocument", errorDoc,
+                "spaMode", spaMode)));
     }
 
     @GetMapping(value = {"/{bucketName}", "/{bucketName}/", "/{bucketName}/{*path}"})
-    @Operation(summary = "Serve a static file from a website-enabled bucket (public)")
+    @Operation(summary = "Serve a static file from a website-enabled bucket (public, no login)")
     public ResponseEntity<byte[]> serveFile(
             @PathVariable String bucketName,
             @PathVariable(required = false) String path) {

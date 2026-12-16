@@ -157,6 +157,19 @@ public class S3ToLambdaTriggerIntegrationTest {
         storageService.createBucketDirectory(testUserId, testBucketName);
     }
 
+    private void registerFunction(String name) {
+        functionRepository.save(Function.builder()
+                .name(name)
+                .userId(testUserId)
+                .accountId(testUser.getAccountId())
+                .runtime(Function.Runtime.PYTHON)
+                .handler("main")
+                .memoryMb(128)
+                .timeoutSec(10)
+                .status(Function.FunctionStatus.ACTIVE)
+                .build());
+    }
+
     @AfterEach
     void tearDown() {
         triggerRepository.deleteAll();
@@ -177,6 +190,7 @@ public class S3ToLambdaTriggerIntegrationTest {
     @Test
     void testTriggerCrudRestApi() {
         // 1. Create Trigger
+        registerFunction("thumbnail-generator");   // a trigger must point at a real function
         CreateTriggerRequest createReq = new CreateTriggerRequest(
                 testBucketName,
                 "thumbnail-generator",
@@ -259,6 +273,7 @@ public class S3ToLambdaTriggerIntegrationTest {
      */
     @Test
     void testLambdaTriggerAliases() {
+        registerFunction("pdf-parser");
         CreateTriggerRequest createReq = new CreateTriggerRequest(
                 testBucketName,
                 "pdf-parser",

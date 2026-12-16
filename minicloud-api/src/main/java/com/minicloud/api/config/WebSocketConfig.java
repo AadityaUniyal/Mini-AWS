@@ -17,15 +17,13 @@ public class WebSocketConfig implements WebSocketConfigurer {
     private final MetricsWebSocketHandler metricsWebSocketHandler;
     private final TaskWebSocketHandler taskWebSocketHandler;
 
-    @Value("${minicloud.websocket.allowed-origins:*}")
+    @Value("${minicloud.cors.allowed-origins:" + AllowedOrigins.LOCALHOST + "}")
     private String allowedOrigins;
 
     @Override
     public void registerWebSocketHandlers(WebSocketHandlerRegistry registry) {
-        String[] origins = allowedOrigins.split(",");
-        for (int i = 0; i < origins.length; i++) {
-            origins[i] = origins[i].trim();
-        }
+        // Browsers send an Origin header on the handshake; non-browser clients (the CLI) do not.
+        String[] origins = AllowedOrigins.parse(allowedOrigins).toArray(String[]::new);
 
         registry.addHandler(metricsWebSocketHandler, "/ws-events/metrics")
                 .setAllowedOriginPatterns(origins);

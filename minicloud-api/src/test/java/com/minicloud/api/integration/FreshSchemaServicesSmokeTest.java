@@ -40,10 +40,13 @@ class FreshSchemaServicesSmokeTest extends FreshSchemaIntegrationTestSupport {
     void s3BucketUploadDownloadAndLambdaTrigger() throws Exception {
         String bucket = unique("smoke-bucket");
         ok(call(HttpMethod.POST, "/api/v1/storage/buckets?name=" + bucket, null, auth));
+        String function = unique("smoke-trigger-fn");
+        ok(call(HttpMethod.POST, "/api/v1/lambda", Map.of("name", function, "runtime", "PYTHON",
+                "handler", "main", "s3Bucket", bucket, "s3Key", "main.py"), auth));
 
         JsonNode trigger = ok(call(HttpMethod.POST, "/api/v1/storage/triggers", Map.of(
                 "bucketName", bucket,
-                "functionName", "smoke-fn",
+                "functionName", function,
                 "events", List.of("s3:ObjectCreated:*"),
                 "enabled", true), auth)).path("data");
         assertEquals(List.of("s3:ObjectCreated:*"),
@@ -198,7 +201,6 @@ class FreshSchemaServicesSmokeTest extends FreshSchemaIntegrationTestSupport {
         "/api/v1/monitoring/audit/recent",
         "/api/v1/logs/streams/" + ADMIN_ACCOUNT_ID,
         "/api/v1/dashboard/live-status",
-        "/api/v1/tenants",
         "/api/v1/diagnostics",
         "/api/v1/scaling/replicas",
         "/api/v1/architecture/topology",

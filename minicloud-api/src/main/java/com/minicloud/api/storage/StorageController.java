@@ -8,6 +8,7 @@ import com.minicloud.api.domain.ObjectRepository;
 import com.minicloud.api.domain.StorageObject;
 import com.minicloud.api.domain.Task;
 import com.minicloud.api.dto.ApiResponse;
+import com.minicloud.api.exception.ResourceNotFoundException;
 import com.minicloud.api.dto.BucketResponse;
 import com.minicloud.api.dto.ObjectResponse;
 import com.minicloud.api.lambda.CreateTriggerRequest;
@@ -82,7 +83,7 @@ public class StorageController {
             @PathVariable String name,
             @RequestParam(required = false) UUID userId) {
 
-        Bucket bucket = resolveBucket(name, userId);
+        Bucket bucket = resolveBucket(name, userId, Access.READ);
 
         List<ObjectResponse> objects = objectRepository.findAllByBucketId(bucket.getId())
                 .stream()
@@ -101,7 +102,7 @@ public class StorageController {
             @RequestParam(required = false) UUID userId) {
 
         final String normalizedKey = key.startsWith("/") ? key.substring(1) : key;
-        Bucket bucket = resolveBucket(name, userId);
+        Bucket bucket = resolveBucket(name, userId, Access.WRITE);
 
         StorageObject obj = objectRepository.findByBucketIdAndObjectKey(bucket.getId(), normalizedKey)
                 .orElseThrow(() -> new RuntimeException("Object not found: " + normalizedKey));
@@ -157,9 +158,11 @@ public class StorageController {
     }
 
     @GetMapping("/buckets/user/{userId}")
-    @Operation(summary = "List all buckets for a user")
+    @Operation(summary = "List the buckets a user of your account created")
     public ResponseEntity<ApiResponse<List<BucketResponse>>> listBuckets(@PathVariable UUID userId) {
+        String account = SecurityUtils.getAuthenticatedAccountId();
         List<BucketResponse> buckets = bucketRepository.findByUserId(userId).stream()
+                .filter(b -> account.equals(b.getAccountId()))
                 .map(b -> toBucketResponse(b, 
                         objectRepository.countByBucketId(b.getId()),
                         objectRepository.sumSizeByBucketId(b.getId())))
@@ -173,7 +176,7 @@ public class StorageController {
             @PathVariable String name,
             @RequestParam(required = false) UUID userId) {
 
-        Bucket bucket = resolveBucket(name, userId);
+        Bucket bucket = resolveBucket(name, userId, Access.WRITE);
 
         // Ask the database, not the disk: objects are written under the owner's user
         // directory, while the bucket directory is created under the account, so a
@@ -203,7 +206,7 @@ public class StorageController {
             @RequestParam("file") MultipartFile file,
             @RequestParam(required = false) Map<String, String> metadata) throws IOException {
 
-        Bucket bucket = resolveBucket(name, userId);
+        Bucket bucket = resolveBucket(name, userId, Access.WRITE);
 
         String objectKey = file.getOriginalFilename() != null ? file.getOriginalFilename() : "unnamed";
         byte[] content = file.getBytes();
@@ -272,7 +275,7 @@ public class StorageController {
             @RequestParam(required = false) UUID userId) throws IOException {
 
         final String normalizedKey = key.startsWith("/") ? key.substring(1) : key;
-        Bucket bucket = resolveBucket(name, userId);
+        Bucket bucket = resolveBucket(name, userId, Access.READ);
 
         StorageObject obj = objectRepository.findByBucketIdAndObjectKey(bucket.getId(), normalizedKey)
                 .orElseThrow(() -> new RuntimeException("Object not found: " + normalizedKey));
@@ -336,23 +339,20 @@ public class StorageController {
         return ResponseEntity.noContent().build();
     }
 
-    private Bucket resolveBucket(String name, UUID userId) {
-        Bucket bucket = bucketRepository.findByName(name)
-                .orElseThrow(() -> new RuntimeException("Bucket not found: " + name));
+    private enum Access { READ, WRITE }
 
-        try {
-            UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
-            if (principal.getAccountId() != null && bucket.getAccountId() != null) {
-                SecurityUtils.validateAccountOwnership(bucket.getAccountId());
-            } else if (userId != null && bucket.getUserId() != null && !bucket.getUserId().equals(userId)) {
-                SecurityUtils.validateAccountOwnership(bucket.getAccountId());
-            }
-        } catch (Exception ignored) {
-            // Fallback for public buckets or unauthenticated reads if enabled
-            if (!bucket.isPublicRead()) {
-                throw ignored;
-            }
+    /**
+     * The bucket, if the caller may use it this way. A public-read bucket can be listed and read
+     * by any account, but only its owner may upload to it or delete from it: the old check let a
+     * public-read bucket be overwritten or deleted by anyone.
+     */
+    private Bucket resolveBucket(String name, UUID userId, Access access) {
+        Bucket bucket = bucketRepository.findByName(name)
+                .orElseThrow(() -> new ResourceNotFoundException("Bucket not found: " + name));
+        if (access == Access.READ && bucket.isPublicRead()) {
+            return bucket;
         }
+        SecurityUtils.validateAccountOwnership(bucket.getAccountId());
         return bucket;
     }
 

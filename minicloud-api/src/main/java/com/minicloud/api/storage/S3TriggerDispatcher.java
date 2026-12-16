@@ -84,7 +84,9 @@ public class S3TriggerDispatcher {
                         log.debug("Generated S3 event notification JSON for Lambda '{}': {}", trigger.getFunctionName(), payloadJson);
 
                         taskService.updateProgress(task.getId(), 50, "RUNNING", null);
+                        // The function is looked up in the bucket's account, never in another one.
                         LambdaExecutionService.InvocationResult result = lambdaExecutionService.invoke(
+                                accountId,
                                 trigger.getFunctionName(),
                                 payloadJson,
                                 userId

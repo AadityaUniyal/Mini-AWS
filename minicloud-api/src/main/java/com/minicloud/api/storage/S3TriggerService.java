@@ -2,6 +2,9 @@ package com.minicloud.api.storage;
 
 import com.minicloud.api.domain.BucketRepository;
 import com.minicloud.api.domain.FunctionRepository;
+import com.minicloud.api.auth.SecurityUtils;
+import com.minicloud.api.domain.Bucket;
+import com.minicloud.api.exception.ResourceNotFoundException;
 import com.minicloud.api.lambda.CreateTriggerRequest;
 import com.minicloud.api.lambda.S3LambdaTrigger;
 import com.minicloud.api.lambda.S3LambdaTriggerRepository;
@@ -47,6 +50,13 @@ public class S3TriggerService {
             events = List.of("s3:ObjectCreated:*");
         }
 
+        // Both ends must belong to the caller: a trigger on someone else's bucket would leak
+        // every upload to them, and one aimed at someone else's function would run their code.
+        Bucket bucket = ownedBucket(request.bucketName());
+        if (!functionRepository.existsByAccountIdAndName(bucket.getAccountId(), request.functionName())) {
+            throw new ResourceNotFoundException("Function not found: " + request.functionName());
+        }
+
         boolean enabled = request.enabled() == null || request.enabled();
 
         S3LambdaTrigger trigger = S3LambdaTrigger.builder()
@@ -69,28 +79,35 @@ public class S3TriggerService {
                 .collect(Collectors.toList());
     }
 
+    /** The triggers on one of the caller's buckets, or on all of the caller's buckets. */
     public List<S3LambdaTrigger> listTriggers(String bucketName, UUID userId) {
         if (bucketName != null && !bucketName.isBlank()) {
-            return triggerRepository.findByBucketName(bucketName);
+            return triggerRepository.findByBucketName(ownedBucket(bucketName).getName());
         }
-        if (userId != null) {
-            return triggerRepository.findByUserId(userId);
-        }
-        return triggerRepository.findAll();
+        return bucketRepository.findByAccountId(SecurityUtils.getAuthenticatedAccountId()).stream()
+                .flatMap(bucket -> triggerRepository.findByBucketName(bucket.getName()).stream())
+                .collect(Collectors.toList());
     }
 
     public S3LambdaTrigger getTrigger(UUID id) {
-        return triggerRepository.findById(id)
-                .orElseThrow(() -> new IllegalArgumentException("Trigger not found: " + id));
+        S3LambdaTrigger trigger = triggerRepository.findById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Trigger not found: " + id));
+        ownedBucket(trigger.getBucketName());
+        return trigger;
     }
 
     @Transactional
     public void deleteTrigger(UUID id) {
-        if (!triggerRepository.existsById(id)) {
-            throw new IllegalArgumentException("Trigger not found: " + id);
-        }
+        getTrigger(id);
         triggerRepository.deleteById(id);
         log.info("Deleted S3 Lambda Trigger ID={}", id);
+    }
+
+    private Bucket ownedBucket(String name) {
+        Bucket bucket = bucketRepository.findByName(name)
+                .orElseThrow(() -> new ResourceNotFoundException("Bucket not found: " + name));
+        SecurityUtils.validateAccountOwnership(bucket.getAccountId());
+        return bucket;
     }
 
     public boolean matchesEvent(S3LambdaTrigger trigger, String incomingEvent) {

@@ -2,6 +2,8 @@ package com.minicloud.api.lambda;
 
 import com.minicloud.api.domain.Function;
 import com.minicloud.api.domain.FunctionRepository;
+import com.minicloud.api.auth.SecurityUtils;
+import com.minicloud.api.exception.ResourceNotFoundException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -23,17 +25,26 @@ public class FunctionManagementService {
 
     @Transactional
     public Function create(Function fn) {
-        if (functionRepository.existsByName(fn.getName())) {
-            throw new IllegalArgumentException("Function name already exists: " + fn.getName());
+        // Names are unique per account (uq_func_account_name), as on AWS.
+        if (functionRepository.existsByAccountIdAndName(fn.getAccountId(), fn.getName())) {
+            throw new IllegalStateException("Function name already exists: " + fn.getName());
         }
         Function saved = functionRepository.save(fn);
         log.info("Function '{}' registered (runtime={})", saved.getName(), saved.getRuntime());
         return saved;
     }
 
+    /**
+     * The caller's function with this name. Two accounts may both have a function called
+     * {@code hello}; looking names up across accounts found (and ran) the other account's.
+     */
     public Function getByName(String name) {
-        return functionRepository.findByName(name)
-                .orElseThrow(() -> new IllegalArgumentException("Function not found: " + name));
+        return getByName(SecurityUtils.getAuthenticatedAccountId(), name);
+    }
+
+    public Function getByName(String accountId, String name) {
+        return functionRepository.findByAccountIdAndName(accountId, name)
+                .orElseThrow(() -> new ResourceNotFoundException("Function not found: " + name));
     }
 
     public Function getById(UUID id) {
@@ -45,8 +56,8 @@ public class FunctionManagementService {
         return functionRepository.findByUserId(userId);
     }
 
-    public List<Function> listAll() {
-        return functionRepository.findAll();
+    public List<Function> listForAccount(String accountId) {
+        return functionRepository.findByAccountId(accountId);
     }
 
     @Transactional
