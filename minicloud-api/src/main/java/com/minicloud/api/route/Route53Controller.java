@@ -40,9 +40,7 @@ public class Route53Controller {
     @PostMapping("/zones")
     @Operation(summary = "Create a new hosted zone")
     public ResponseEntity<ApiResponse<HostedZone>> createZone(@RequestBody Map<String, String> request) {
-        UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
-        String accountId = principal.getAccountId() != null ? principal.getAccountId() : request.get("accountId");
-        
+        String accountId = SecurityUtils.getAuthenticatedAccountId();
         HostedZone zone = route53Service.createZone(
                 request.get("name"),
                 accountId,
@@ -60,8 +58,12 @@ public class Route53Controller {
     @PostMapping("/records")
     @Operation(summary = "Create a DNS record")
     public ResponseEntity<ApiResponse<DnsRecord>> createRecord(@RequestBody Map<String, Object> request) {
-        UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
-        String accountId = principal.getAccountId() != null ? principal.getAccountId() : (request.get("accountId") != null ? request.get("accountId").toString() : null);
+        String accountId = SecurityUtils.getAuthenticatedAccountId();
+        for (String field : List.of("zoneId", "name", "type", "value")) {
+            if (request.get(field) == null) {
+                throw new IllegalArgumentException(field + " is required");
+            }
+        }
 
         DnsRecord record = route53Service.createRecord(
                 UUID.fromString(request.get("zoneId").toString()),
@@ -72,6 +74,14 @@ public class Route53Controller {
                 accountId
         );
         return ResponseEntity.ok(ApiResponse.ok("Record created", record));
+    }
+
+    @GetMapping("/resolve")
+    @Operation(summary = "Resolve a name against the caller's hosted zones")
+    public ResponseEntity<ApiResponse<Route53Service.Resolution>> resolve(
+            @RequestParam String name, @RequestParam(required = false, defaultValue = "A") String type) {
+        return ResponseEntity.ok(ApiResponse.ok("Resolved",
+                route53Service.resolve(SecurityUtils.getAuthenticatedAccountId(), name, type)));
     }
 
     @DeleteMapping("/zones/{zoneId}")

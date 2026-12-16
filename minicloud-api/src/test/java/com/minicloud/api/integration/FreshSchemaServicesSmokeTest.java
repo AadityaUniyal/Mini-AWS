@@ -202,7 +202,7 @@ class FreshSchemaServicesSmokeTest extends FreshSchemaIntegrationTestSupport {
         "/api/v1/logs/streams/" + ADMIN_ACCOUNT_ID,
         "/api/v1/dashboard/live-status",
         "/api/v1/diagnostics",
-        "/api/v1/scaling/replicas",
+        "/api/v1/autoscaling/groups",
         "/api/v1/architecture/topology",
         "/api/v1/tasks"
     })

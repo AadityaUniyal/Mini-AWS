@@ -45,6 +45,7 @@ public class ProxyService {
     private final NetworkingAdvisor networkingAdvisor;
     private final NetworkAclService networkAclService;
     private final ProxyTargetPolicy targetPolicy;
+    private final Route53Service route53Service;
 
     private static final int HEALTH_TIMEOUT_MS  = 3_000;
     private static final int FORWARD_TIMEOUT_MS = 30_000;
@@ -93,10 +94,13 @@ public class ProxyService {
      * @param path the request path after {@code /proxy}, with its query string
      */
     public ProxyResponse forward(Route route, String path, String method,
-                                 Map<String, List<String>> incomingHeaders, byte[] body) {
+                                 Map<String, List<String>> incomingHeaders, byte[] body, String clientIp) {
         InetAddress target;
         try {
-            target = targetPolicy.resolveAllowedTarget(route.getTargetHost(), route.getTargetPort());
+            // A name in one of the route owner's hosted zones resolves through Route 53 first.
+            String host = route53Service.resolveAddress(route.getAccountId(), route.getTargetHost())
+                    .orElse(route.getTargetHost());
+            target = targetPolicy.resolveAllowedTarget(host, route.getTargetPort());
         } catch (IllegalArgumentException e) {
             log.warn("Proxy blocked for route '{}': {}", route.getName(), e.getMessage());
             return ProxyResponse.error(403, "Forbidden: " + e.getMessage());
@@ -104,12 +108,12 @@ public class ProxyService {
 
         UUID subnetId = route.getEc2InstanceId() == null ? null
                 : instanceRepository.findById(route.getEc2InstanceId()).map(Instance::getSubnetId).orElse(null);
-        if (subnetId != null && !networkAclService.isTrafficAllowed(subnetId, route.getTargetPort(), "TCP", "0.0.0.0/0")) {
+        if (subnetId != null && !networkAclService.isTrafficAllowed(subnetId, route.getTargetPort(), "TCP", clientIp)) {
             log.warn("Proxy blocked by network ACL for route '{}' to {}:{}",
                     route.getName(), route.getTargetHost(), route.getTargetPort());
             return ProxyResponse.error(403, "Forbidden: blocked by the subnet's network ACL");
         }
-        if (!isAllowedBySecurityGroup(route)) {
+        if (!isAllowedBySecurityGroup(route, clientIp)) {
             log.warn("Proxy blocked by security group for route '{}' to {}:{}",
                     route.getName(), route.getTargetHost(), route.getTargetPort());
             return ProxyResponse.error(403, "Forbidden: blocked by the security group");
@@ -182,7 +186,7 @@ public class ProxyService {
         }
     }
 
-    private boolean isAllowedBySecurityGroup(Route route) {
+    private boolean isAllowedBySecurityGroup(Route route, String clientIp) {
         SecurityGroup sg = null;
         if (route.getEc2InstanceId() != null) {
             sg = instanceRepository.findById(route.getEc2InstanceId())
@@ -195,7 +199,7 @@ public class ProxyService {
                     .flatMap(db -> db.getSecurityGroupId() != null ? securityGroupRepository.findById(db.getSecurityGroupId()) : Optional.empty())
                     .orElse(null);
         }
-        return sg == null || networkingAdvisor.isIngressAllowed(sg, route.getTargetPort(), SecurityGroupRule.Protocol.TCP, "0.0.0.0/0");
+        return sg == null || networkingAdvisor.isIngressAllowed(sg, route.getTargetPort(), SecurityGroupRule.Protocol.TCP, clientIp);
     }
 
     private static String hostWithoutPort(String hostHeader) {

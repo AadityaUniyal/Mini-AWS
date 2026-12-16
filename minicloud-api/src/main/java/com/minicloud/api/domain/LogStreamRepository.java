@@ -9,6 +9,6 @@ import java.util.UUID;
 
 @Repository
 public interface LogStreamRepository extends JpaRepository<LogStream, UUID> {
-    Optional<LogStream> findByLogGroupNameAndLogStreamName(String logGroupName, String logStreamName);
+    Optional<LogStream> findByAccountIdAndLogGroupNameAndLogStreamName(String accountId, String logGroupName, String logStreamName);
     List<LogStream> findByAccountId(String accountId);
 }

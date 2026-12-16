@@ -1,5 +1,6 @@
 package com.minicloud.api.iam;
 
+import com.minicloud.api.auth.AccountGuard;
 import com.minicloud.api.dto.ApiResponse;
 import com.minicloud.api.domain.*;
 import com.minicloud.api.iam.PolicyEvaluator;
@@ -22,7 +23,7 @@ import org.springframework.web.bind.annotation.*;
 public class PolicyEvaluationController {
 
     private final PolicyEvaluator policyEvaluator;
-    private final UserRepository userRepository;
+    private final AccountGuard accountGuard;
 
     @GetMapping
     @Operation(summary = "Evaluate whether a user is authorized for an action on a resource")
@@ -31,13 +32,8 @@ public class PolicyEvaluationController {
             @RequestParam String action,
             @RequestParam String resource) {
 
-        User user = userRepository.findByUsername(username)
-                .orElse(null);
-
-        if (user == null) {
-            return ResponseEntity.ok(ApiResponse.ok("User not found", false));
-        }
-
+        // Only users of the caller's own account can be evaluated; others are 404 / 403.
+        User user = accountGuard.requireUserInCallerAccount(username);
         boolean authorized = policyEvaluator.isAuthorized(user, action, resource);
         return ResponseEntity.ok(ApiResponse.ok(authorized));
     }

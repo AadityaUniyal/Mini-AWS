@@ -55,7 +55,8 @@ public class MetricsService {
         log.debug("Sampled system metrics for live tracking");
     }
 
-    public MetricsResponse getSystemMetrics() {
+    /** Synchronized because each call advances the CPU tick baseline the next one measures from. */
+    public synchronized MetricsResponse getSystemMetrics() {
         CentralProcessor processor = hardware.getProcessor();
         double cpuLoad = processor.getSystemCpuLoadBetweenTicks(prevTicks) * 100;
         prevTicks = processor.getSystemCpuLoadTicks();
@@ -81,6 +82,11 @@ public class MetricsService {
                 .diskUsedGb(usedDiskGb)
                 .activeThreads(Thread.activeCount())
                 .uptimeSeconds(os.getSystemUptime())
+                .totalRamMb(totalRamGb * 1024.0)
+                .totalDiskGb(totalDiskGb)
+                .jvmHeapUsedMb((Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024.0 * 1024.0))
+                .jvmHeapMaxMb(Runtime.getRuntime().maxMemory() / (1024.0 * 1024.0))
+                .processUptimeSeconds(java.lang.management.ManagementFactory.getRuntimeMXBean().getUptime() / 1000.0)
                 .build();
     }
 

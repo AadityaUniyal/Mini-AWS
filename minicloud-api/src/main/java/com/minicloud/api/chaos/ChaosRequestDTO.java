@@ -18,6 +18,5 @@ import lombok.NoArgsConstructor;
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public class ChaosRequestDTO {
     private String autoScalingGroupId;
-    private String accountId;
     private String groupName;
 }

@@ -88,6 +88,9 @@ public class SecurityGroupController {
             type = SecurityGroupRule.RuleType.EGRESS;
         }
 
+        if (ruleDto.getCidrIp() != null && !com.minicloud.api.route.CidrMatcher.isValid(ruleDto.getCidrIp())) {
+            throw new IllegalArgumentException("Invalid CIDR: " + ruleDto.getCidrIp());
+        }
         SecurityGroupRule rule = SecurityGroupRule.builder()
                 .securityGroup(sg)
                 .type(type)
@@ -105,7 +108,9 @@ public class SecurityGroupController {
     @GetMapping("/user/{userId}")
     @Operation(summary = "List security groups by user ID")
     public ResponseEntity<ApiResponse<List<SecurityGroupResponse>>> list(@PathVariable UUID userId) {
+        String accountId = SecurityUtils.getAuthenticatedAccountId();
         List<SecurityGroupResponse> responses = securityGroupRepository.findByUserId(userId).stream()
+                .filter(sg -> accountId.equals(sg.getAccountId()))
                 .map(this::toSgResponse)
                 .collect(Collectors.toList());
         return ResponseEntity.ok(ApiResponse.ok(responses));

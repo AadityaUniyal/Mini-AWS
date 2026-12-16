@@ -1,98 +1,119 @@
 package com.minicloud.api.monitoring;
 
-import com.minicloud.api.monitoring.AutoScalingService;
-import com.minicloud.api.monitoring.AutoScalingService.ScalingDecision;
-import com.minicloud.api.monitoring.AutoScalingService.ScalingEvent;
+import com.minicloud.api.iam.IamAuthorizer;
+import com.minicloud.api.auth.SecurityUtils;
+import com.minicloud.api.auth.UserPrincipal;
+import com.minicloud.api.domain.AutoScalingGroup;
+import com.minicloud.api.domain.Instance;
+import com.minicloud.api.dto.ApiResponse;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/**
- * AutoScalingController — REST API for the horizontal scaling engine.
- *
- *  GET  /scaling/replicas         → current replica counts for all services
- *  GET  /scaling/metrics          → current CPU readings per service
- *  GET  /scaling/events           → recent scaling event history
- *  POST /scaling/evaluate         → manually trigger evaluation for a service
- *  PUT  /scaling/{service}/replicas → manually set replica count (admin)
- */
+/** EC2 Auto Scaling groups of the caller's account. */
 @RestController
-@RequestMapping("/api/v1/scaling")
+@RequestMapping("/api/v1/autoscaling/groups")
 @RequiredArgsConstructor
-@Tag(name = "Auto-Scaling", description = "Horizontal scaling engine — replica management and metrics")
+@Tag(name = "Auto Scaling", description = "Groups of instances kept at a desired size, replaced when unhealthy, scaled on CPU")
+@SecurityRequirement(name = "BearerAuth")
 public class AutoScalingController {
+
+    private final IamAuthorizer iam;
 
     private final AutoScalingService autoScalingService;
 
-    @GetMapping("/replicas")
-    @SecurityRequirement(name = "BearerAuth")
-    @Operation(summary = "Get current replica counts for all managed services")
-    public ResponseEntity<Map<String, Object>> getReplicaCounts() {
-        return ResponseEntity.ok(Map.of(
-                "data", autoScalingService.getAllReplicaCounts(),
-                "message", "Current replica counts"
-        ));
+    public record CapacityRequest(Integer minSize, Integer maxSize, Integer desiredCapacity) {
     }
 
-    @GetMapping("/metrics")
-    @SecurityRequirement(name = "BearerAuth")
-    @Operation(summary = "Get current CPU readings for all managed services")
-    public ResponseEntity<Map<String, Object>> getCpuMetrics() {
-        return ResponseEntity.ok(Map.of(
-                "data", autoScalingService.getAllCpuReadings(),
-                "message", "Current CPU utilization per service"
-        ));
+    @PostMapping
+    @Operation(summary = "Create an Auto Scaling group; its instances are launched at once")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> create(@RequestBody AutoScalingService.CreateGroupRequest request) {
+        iam.require("autoscaling:CreateAutoScalingGroup", IamAuthorizer.autoScalingGroup(SecurityUtils.getAuthenticatedAccountId(), request.name()));
+        UserPrincipal caller = SecurityUtils.getAuthenticatedPrincipal();
+        AutoScalingGroup group = autoScalingService.createGroup(caller.getAccountId(), caller.getUserId(), request);
+        return ResponseEntity.status(HttpStatus.CREATED).body(ApiResponse.ok("Auto Scaling group created", view(group)));
     }
 
-    @GetMapping("/events")
-    @SecurityRequirement(name = "BearerAuth")
-    @Operation(summary = "Get recent scaling events (audit trail)")
-    public ResponseEntity<Map<String, Object>> getScalingEvents(
-            @RequestParam(defaultValue = "50") int limit) {
-
-        List<ScalingEvent> events = autoScalingService.getRecentEvents(limit);
-        return ResponseEntity.ok(Map.of(
-                "data", events,
-                "count", events.size()
-        ));
+    @GetMapping
+    @Operation(summary = "List the account's Auto Scaling groups")
+    public ResponseEntity<ApiResponse<List<Map<String, Object>>>> list() {
+        iam.require("autoscaling:DescribeAutoScalingGroups", "*");
+        List<Map<String, Object>> groups = autoScalingService.listGroups(SecurityUtils.getAuthenticatedAccountId())
+                .stream().map(this::view).toList();
+        return ResponseEntity.ok(ApiResponse.ok(groups));
     }
 
-    @PostMapping("/evaluate")
-    @SecurityRequirement(name = "BearerAuth")
-    @Operation(summary = "Trigger scaling evaluation for a service with a given CPU reading")
-    public ResponseEntity<Map<String, Object>> evaluate(
-            @RequestParam String service,
-            @RequestParam double cpuPercent) {
-
-        autoScalingService.updateCpuReading(service, cpuPercent);
-        ScalingDecision decision = autoScalingService.evaluateService(service, cpuPercent);
-        return ResponseEntity.ok(Map.of(
-                "service", service,
-                "action", decision.action().name(),
-                "previousReplicas", decision.previousReplicas(),
-                "newReplicas", decision.newReplicas(),
-                "cpuPercent", cpuPercent
-        ));
+    @GetMapping("/{name}")
+    @Operation(summary = "Describe an Auto Scaling group and its instances")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> get(@PathVariable String name) {
+        iam.require("autoscaling:DescribeAutoScalingGroups", IamAuthorizer.autoScalingGroup(SecurityUtils.getAuthenticatedAccountId(), name));
+        return ResponseEntity.ok(ApiResponse.ok(view(autoScalingService.getGroup(SecurityUtils.getAuthenticatedAccountId(), name))));
     }
 
-    @PutMapping("/{service}/replicas")
-    @SecurityRequirement(name = "BearerAuth")
-    @Operation(summary = "Manually set replica count for a service (admin override)")
-    public ResponseEntity<Map<String, Object>> setReplicas(
-            @PathVariable String service,
-            @RequestParam int count) {
+    @PutMapping("/{name}/capacity")
+    @Operation(summary = "Change min, max or desired capacity; instances are launched or terminated to match")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> setCapacity(@PathVariable String name, @RequestBody CapacityRequest request) {
+        iam.require("autoscaling:UpdateAutoScalingGroup", IamAuthorizer.autoScalingGroup(SecurityUtils.getAuthenticatedAccountId(), name));
+        AutoScalingGroup group = autoScalingService.updateCapacity(SecurityUtils.getAuthenticatedAccountId(), name,
+                request.minSize(), request.maxSize(), request.desiredCapacity());
+        return ResponseEntity.ok(ApiResponse.ok("Capacity updated", view(group)));
+    }
 
-        autoScalingService.setReplicaCount(service, count);
-        return ResponseEntity.ok(Map.of(
-                "service", service,
-                "replicas", autoScalingService.getReplicaCount(service),
-                "message", "Replica count updated"
-        ));
+    @PostMapping("/{name}/reconcile")
+    @Operation(summary = "Run a health check and capacity pass over the group now")
+    public ResponseEntity<ApiResponse<AutoScalingService.ReconcileResult>> reconcile(@PathVariable String name) {
+        iam.require("autoscaling:UpdateAutoScalingGroup", IamAuthorizer.autoScalingGroup(SecurityUtils.getAuthenticatedAccountId(), name));
+        AutoScalingGroup group = autoScalingService.getGroup(SecurityUtils.getAuthenticatedAccountId(), name);
+        return ResponseEntity.ok(ApiResponse.ok(autoScalingService.reconcile(group)));
+    }
+
+    @GetMapping("/{name}/activities")
+    @Operation(summary = "Recent launches, terminations and scaling decisions of the group")
+    public ResponseEntity<ApiResponse<List<AutoScalingService.ScalingActivity>>> activities(
+            @PathVariable String name, @RequestParam(defaultValue = "50") int limit) {
+        iam.require("autoscaling:DescribeScalingActivities", IamAuthorizer.autoScalingGroup(SecurityUtils.getAuthenticatedAccountId(), name));
+        String accountId = SecurityUtils.getAuthenticatedAccountId();
+        autoScalingService.getGroup(accountId, name);
+        return ResponseEntity.ok(ApiResponse.ok(autoScalingService.activities(accountId, name, limit)));
+    }
+
+    @DeleteMapping("/{name}")
+    @Operation(summary = "Terminate the group's instances and delete the group")
+    public ResponseEntity<ApiResponse<String>> delete(@PathVariable String name) {
+        iam.require("autoscaling:DeleteAutoScalingGroup", IamAuthorizer.autoScalingGroup(SecurityUtils.getAuthenticatedAccountId(), name));
+        autoScalingService.deleteGroup(SecurityUtils.getAuthenticatedAccountId(), name);
+        return ResponseEntity.ok(ApiResponse.ok("Auto Scaling group deleted", name));
+    }
+
+    private Map<String, Object> view(AutoScalingGroup group) {
+        Map<String, Object> v = new LinkedHashMap<>();
+        v.put("id", group.getId().toString());
+        v.put("name", group.getName());
+        v.put("instanceType", group.getInstanceType().name());
+        v.put("minSize", group.getMinSize());
+        v.put("maxSize", group.getMaxSize());
+        v.put("desiredCapacity", group.getDesiredCapacity());
+        v.put("scaleUpCpu", group.getScaleUpCpu());
+        v.put("scaleDownCpu", group.getScaleDownCpu());
+        List<Map<String, Object>> instances = autoScalingService.members(group).stream().map(i -> {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", i.getId().toString());
+            m.put("name", i.getName());
+            m.put("state", i.getState().name());
+            m.put("cpuUsage", i.getCpuUsage());
+            return m;
+        }).toList();
+        v.put("instances", instances);
+        v.put("runningCount", autoScalingService.members(group).stream()
+                .filter(i -> i.getState() == com.minicloud.api.domain.InstanceState.RUNNING).count());
+        return v;
     }
 }

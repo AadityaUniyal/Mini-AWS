@@ -1,321 +1,229 @@
 package com.minicloud.api.integration;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.minicloud.api.chaos.ChaosRequestDTO;
-import com.minicloud.api.chaos.ChaosResultDTO;
-import com.minicloud.api.config.TestSecurityConfig;
-import com.minicloud.api.domain.*;
-import com.minicloud.api.dto.ApiResponse;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.minicloud.api.compute.InstanceHealthMonitor;
+import com.minicloud.api.domain.AutoScalingGroup;
+import com.minicloud.api.domain.Instance;
+import com.minicloud.api.domain.InstanceRepository;
+import com.minicloud.api.domain.InstanceState;
+import com.minicloud.api.monitoring.AutoScalingService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.web.client.TestRestTemplate;
-import org.springframework.boot.test.web.server.LocalServerPort;
-import org.springframework.context.annotation.Import;
-import org.springframework.http.*;
-import org.springframework.boot.autoconfigure.domain.EntityScan;
-import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
-import org.springframework.test.context.TestPropertySource;
-import org.springframework.web.socket.TextMessage;
-import org.springframework.web.socket.WebSocketSession;
-import org.springframework.web.socket.client.standard.StandardWebSocketClient;
-import org.springframework.web.socket.handler.TextWebSocketHandler;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 
-import java.net.URI;
 import java.time.LocalDateTime;
-import java.util.*;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import com.minicloud.api.MiniCloudApiApplication;
-
 /**
- * Integration tests for Chaos Engineering & Self-Healing Resilience.
- *
- * Verifies:
- * 1. Chaos injection endpoint POST /api/v1/chaos/terminate-random-instance.
- * 2. Random selection and termination of running instances in an ASG / fleet.
- * 3. Instance state machine transition to TERMINATED.
- * 4. Capacity deficit detection and automatic self-healing replenishment.
- * 5. Configuration preservation for replacement instances.
- * 6. WebSocket event broadcasts for CHAOS_INSTANCE_TERMINATED and SELF_HEALING_RECOVERY.
- * 7. Error handling when no running instances are available.
+ * Auto Scaling groups and Chaos Monkey against real processes: every instance here is a process
+ * started by the LOCAL runtime, chaos really kills one, and the replacement is really launched.
  */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, classes = MiniCloudApiApplication.class)
-@TestPropertySource(properties = {
-        "java.awt.headless=true",
-        "minicloud.system-tray.enabled=false",
-        "minicloud.h2.tcp.enabled=false",
-        "spring.datasource.url=jdbc:h2:mem:chaos_testdb;DB_CLOSE_DELAY=-1",
-        "spring.datasource.username=sa",
-        "spring.datasource.password=",
-        "spring.jpa.hibernate.ddl-auto=create-drop",
-        "spring.profiles.active=test"
-})
-@Import(TestSecurityConfig.class)
-public class ChaosSelfHealingIntegrationTest {
-
-    @LocalServerPort
-    private int port;
+class ChaosSelfHealingIntegrationTest extends FreshSchemaIntegrationTestSupport {
 
     @Autowired
-    private TestRestTemplate restTemplate;
+    InstanceRepository instanceRepository;
 
     @Autowired
-    private InstanceRepository instanceRepository;
+    InstanceHealthMonitor healthMonitor;
 
     @Autowired
-    private UserRepository userRepository;
+    AutoScalingService autoScalingService;
 
-    @Autowired
-    private TaskRepository taskRepository;
-
-    @Autowired
-    private ObjectMapper objectMapper;
-
-    private String baseUrl;
-    private User testUser;
-    private String testAccountId;
+    private HttpHeaders admin;
+    private final List<String> groupsToDelete = new ArrayList<>();
 
     @BeforeEach
-    void setUp() {
-        baseUrl = "http://localhost:" + port;
-
-        instanceRepository.deleteAll();
-        taskRepository.deleteAll();
-        userRepository.deleteAll();
-
-        testAccountId = "123456789012";
-        testUser = User.builder()
-                .username("chaos-tester-" + System.currentTimeMillis())
-                .email("chaos@minicloud.test")
-                .passwordHash("hashed")
-                .accountId(testAccountId)
-                .role(UserRole.ADMIN)
-                .enabled(true)
-                .rootUser(false)
-                .build();
-        testUser = userRepository.save(testUser);
+    void login() throws Exception {
+        admin = loginAsSeededAdmin();
     }
 
     @AfterEach
-    void tearDown() {
-        instanceRepository.deleteAll();
-        taskRepository.deleteAll();
-        userRepository.deleteAll();
+    void deleteGroups() {
+        for (String name : groupsToDelete) {
+            call(HttpMethod.DELETE, "/api/v1/autoscaling/groups/" + name, null, admin);
+        }
     }
 
-    private Instance seedInstance(String name, InstanceState state, InstanceType type, String accountId) {
-        Instance instance = Instance.builder()
-                .userId(testUser.getId())
-                .accountId(accountId != null ? accountId : testAccountId)
-                .name(name)
-                .type(type != null ? type : InstanceType.T2_MICRO)
-                .state(state)
-                .privateIp("10.0.1." + (new Random().nextInt(200) + 10))
-                .publicIp("54.210.10." + (new Random().nextInt(200) + 10))
-                .pid(1000L + new Random().nextInt(50000))
-                .command("sleep 3600")
-                .launchedAt(LocalDateTime.now().minusHours(1))
-                .createdAt(LocalDateTime.now().minusHours(1))
-                .build();
-        return instanceRepository.save(instance);
+    private String createGroup(int min, int desired, int max) throws Exception {
+        String name = "asg-" + suffix();
+        ResponseEntity<String> created = call(HttpMethod.POST, "/api/v1/autoscaling/groups", Map.of(
+                "name", name, "minSize", min, "desiredCapacity", desired, "maxSize", max), admin);
+        assertEquals(HttpStatus.CREATED, created.getStatusCode(), created.getBody());
+        groupsToDelete.add(name);
+        return name;
+    }
+
+    private List<Instance> running(String group) {
+        AutoScalingGroup asg = autoScalingService.getGroup(ADMIN_ACCOUNT_ID, group);
+        return autoScalingService.members(asg).stream().filter(i -> i.getState() == InstanceState.RUNNING).toList();
+    }
+
+    /** Launches a standalone instance through the API and waits for its background task. */
+    private Instance launch(HttpHeaders who, String name, String command) throws Exception {
+        Map<String, Object> body = new java.util.HashMap<>(Map.of("name", name));
+        if (command != null) body.put("command", command);
+        String taskId = ok(call(HttpMethod.POST, "/api/v1/compute/instances/launch", body, who)).path("data").path("id").asText();
+        assertTaskCompleted(waitForTaskToFinish(taskId, who));
+        return instanceRepository.findAll().stream().filter(i -> name.equals(i.getName())).findFirst().orElseThrow();
+    }
+
+    /** The state the health check moves the instance to, even if the background check got there first. */
+    private InstanceState stateAfterCheck(Instance instance) {
+        return healthMonitor.check(instance)
+                .orElseGet(() -> instanceRepository.findById(instance.getId()).orElseThrow().getState());
+    }
+
+    private static boolean alive(Long pid) {
+        return pid != null && ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
     }
 
     @Test
-    @DisplayName("R4.1 & R4.2: Chaos Monkey terminates random running instance and triggers self-healing replenishment")
-    void testChaosTerminationAndSelfHealingReplenishment() {
-        // Given 3 running instances in an ASG fleet
-        Instance inst1 = seedInstance("asg-prod-node-1", InstanceState.RUNNING, InstanceType.T2_MICRO, testAccountId);
-        Instance inst2 = seedInstance("asg-prod-node-2", InstanceState.RUNNING, InstanceType.T2_SMALL, testAccountId);
-        Instance inst3 = seedInstance("asg-prod-node-3", InstanceState.RUNNING, InstanceType.T2_MEDIUM, testAccountId);
+    void aNewGroupLaunchesItsDesiredCapacityAsRealProcesses() throws Exception {
+        String group = createGroup(1, 2, 3);
 
-        List<UUID> initialIds = List.of(inst1.getId(), inst2.getId(), inst3.getId());
-
-        // When invoking chaos termination endpoint
-        String url = baseUrl + "/api/v1/chaos/terminate-random-instance";
-        HttpHeaders headers = new HttpHeaders();
-        headers.setContentType(MediaType.APPLICATION_JSON);
-        HttpEntity<ChaosRequestDTO> entity = new HttpEntity<>(headers);
-
-        ResponseEntity<String> response = restTemplate.postForEntity(url, entity, String.class);
-
-        // Then HTTP 200 OK returned
-        assertEquals(HttpStatus.OK, response.getStatusCode(), "Chaos endpoint must return 200 OK");
-        assertNotNull(response.getBody());
-
-        // Parse response
-        try {
-            ApiResponse<ChaosResultDTO> apiResponse = objectMapper.readValue(
-                    response.getBody(),
-                    new TypeReference<ApiResponse<ChaosResultDTO>>() {}
-            );
-
-            assertTrue(apiResponse.isSuccess(), "ApiResponse success should be true");
-            ChaosResultDTO result = apiResponse.getData();
-            assertNotNull(result, "ChaosResultDTO data should not be null");
-
-            // Verify Chaos Result payload details
-            assertEquals("TERMINATE_INSTANCE", result.getChaosAction());
-            assertEquals("RUNNING", result.getPreviousState());
-            assertEquals("TERMINATED", result.getCurrentState());
-            assertTrue(result.isDeficitDetected(), "Deficit must be detected");
-            assertEquals("SELF_HEALING_COMPLETED", result.getStatus());
-            assertNotNull(result.getTimestamp());
-
-            // Verify terminated instance is one of the running instances
-            UUID terminatedId = UUID.fromString(result.getTerminatedInstanceId());
-            assertTrue(initialIds.contains(terminatedId), "Terminated instance ID must be one of the running instances");
-
-            // Verify DB state of terminated instance is TERMINATED
-            Instance dbTerminated = instanceRepository.findById(terminatedId).orElseThrow();
-            assertEquals(InstanceState.TERMINATED, dbTerminated.getState(), "Terminated instance in DB must have state TERMINATED");
-            assertNull(dbTerminated.getPid(), "Terminated instance process ID should be null");
-
-            // Verify replacement instance was launched and is RUNNING
-            assertNotNull(result.getReplacementInstanceId(), "Replacement instance ID must be populated");
-            UUID replacementId = UUID.fromString(result.getReplacementInstanceId());
-            assertNotEquals(terminatedId, replacementId, "Replacement instance ID must differ from terminated instance ID");
-
-            Instance dbReplacement = instanceRepository.findById(replacementId).orElseThrow();
-            assertEquals(InstanceState.RUNNING, dbReplacement.getState(), "Replacement instance in DB must be RUNNING");
-            assertNotNull(dbReplacement.getPrivateIp(), "Replacement instance must have assigned private IP");
-            assertNotNull(dbReplacement.getPublicIp(), "Replacement instance must have assigned public IP");
-
-            // Verify total active running instances count equals original target capacity (3 instances)
-            List<Instance> currentRunning = instanceRepository.findByState(InstanceState.RUNNING);
-            assertEquals(3, currentRunning.size(), "Self-healing must restore the cluster running capacity to 3 instances");
-
-        } catch (Exception e) {
-            fail("Failed to parse and validate chaos response: " + e.getMessage());
+        List<Instance> members = running(group);
+        assertEquals(2, members.size());
+        for (Instance member : members) {
+            assertTrue(alive(member.getPid()), "member " + member.getName() + " has no live process");
         }
     }
 
     @Test
-    @DisplayName("R4.1: Chaos termination with specific Auto Scaling Group parameter")
-    void testChaosTerminationWithAsgFilter() {
-        // Given instances in two different groups
-        Instance alpha1 = seedInstance("asg-alpha-node-1", InstanceState.RUNNING, InstanceType.T2_MICRO, testAccountId);
-        Instance alpha2 = seedInstance("asg-alpha-node-2", InstanceState.RUNNING, InstanceType.T2_MICRO, testAccountId);
-        Instance beta1 = seedInstance("asg-beta-node-1", InstanceState.RUNNING, InstanceType.T2_MICRO, testAccountId);
+    void chaosKillsARealProcessAndTheGroupReplacesIt() throws Exception {
+        String group = createGroup(2, 2, 3);
+        Map<UUID, Long> before = running(group).stream().collect(Collectors.toMap(Instance::getId, Instance::getPid));
 
-        // When targeting asg-alpha
-        String url = baseUrl + "/api/v1/chaos/terminate-random-instance?autoScalingGroupId=asg-alpha";
-        ResponseEntity<String> response = restTemplate.postForEntity(url, null, String.class);
+        JsonNode result = ok(call(HttpMethod.POST, "/api/v1/chaos/terminate-random-instance?autoScalingGroupId=" + group, null, admin))
+                .path("data");
 
-        assertEquals(HttpStatus.OK, response.getStatusCode());
+        assertEquals("SELF_HEALING_COMPLETED", result.path("status").asText(), result.toString());
+        UUID victim = UUID.fromString(result.path("terminatedInstanceId").asText());
+        assertTrue(before.containsKey(victim), "the victim must come from the group");
+        assertFalse(alive(before.get(victim)), "the victim's process must really be dead");
+        assertEquals("TERMINATED", result.path("terminatedInstance").path("newState").asText());
 
-        try {
-            ApiResponse<ChaosResultDTO> apiResponse = objectMapper.readValue(
-                    response.getBody(),
-                    new TypeReference<ApiResponse<ChaosResultDTO>>() {}
-            );
-            ChaosResultDTO result = apiResponse.getData();
-            UUID terminatedId = UUID.fromString(result.getTerminatedInstanceId());
+        UUID replacement = UUID.fromString(result.path("replacementInstanceId").asText());
+        assertFalse(before.containsKey(replacement));
+        List<Instance> after = running(group);
+        assertEquals(2, after.size(), "the group is back at its desired capacity");
+        assertTrue(after.stream().anyMatch(i -> i.getId().equals(replacement) && alive(i.getPid())));
+    }
 
-            // Should have terminated an alpha node, not beta
-            assertTrue(terminatedId.equals(alpha1.getId()) || terminatedId.equals(alpha2.getId()),
-                    "Terminated instance should belong to targeted ASG 'asg-alpha'");
-            assertNotEquals(beta1.getId(), terminatedId, "Beta node should not have been terminated");
+    @Test
+    void anInstanceOutsideAnyGroupIsDetectedButNotReplaced() throws Exception {
+        HttpHeaders other = registerAndLogIn("chaos-" + suffix());
+        String id = launch(other, "lonely-" + suffix(), null).getId().toString();
 
-            // Verify replacement was created
-            UUID replacementId = UUID.fromString(result.getReplacementInstanceId());
-            Instance replacement = instanceRepository.findById(replacementId).orElseThrow();
-            assertEquals(InstanceState.RUNNING, replacement.getState());
-            assertTrue(replacement.getName().contains("alpha"), "Replacement name should reflect the ASG");
+        JsonNode result = ok(call(HttpMethod.POST, "/api/v1/chaos/terminate-random-instance", null, other)).path("data");
 
-        } catch (Exception e) {
-            fail("Failed validating ASG filtered chaos termination: " + e.getMessage());
+        assertEquals(id, result.path("terminatedInstanceId").asText(), "only the caller's own instances are candidates");
+        assertEquals("NO_AUTO_SCALING_GROUP", result.path("status").asText());
+        assertEquals("FAILED", result.path("terminatedInstance").path("newState").asText());
+        assertTrue(result.path("replacementInstanceId").isMissingNode());
+    }
+
+    @Test
+    void theHealthCheckTellsACrashFromACleanShutdown() throws Exception {
+        Instance crashed = launch(admin, "crash-" + suffix(), null);
+        assertTrue(alive(crashed.getPid()));
+        ProcessHandle.of(crashed.getPid()).ifPresent(p -> {
+            p.descendants().forEach(ProcessHandle::destroyForcibly);
+            p.destroyForcibly();
+            p.onExit().join();
+        });
+        assertEquals(InstanceState.FAILED, stateAfterCheck(crashed));
+
+        Instance clean = launch(admin, "clean-" + suffix(), "exit 0");
+        if (clean.getPid() != null) {
+            ProcessHandle.of(clean.getPid()).ifPresent(p -> p.onExit().join());
         }
+        assertEquals(InstanceState.STOPPED, stateAfterCheck(clean), "a process that exits with 0 shut its instance down");
     }
 
     @Test
-    @DisplayName("R4.1: Chaos termination with RequestBody DTO")
-    void testChaosTerminationWithRequestBody() {
-        Instance inst = seedInstance("asg-gamma-1", InstanceState.RUNNING, InstanceType.T2_MICRO, testAccountId);
+    void changingTheDesiredCapacityLaunchesAndTerminatesInstances() throws Exception {
+        String group = createGroup(1, 1, 4);
 
-        ChaosRequestDTO req = ChaosRequestDTO.builder()
-                .autoScalingGroupId("asg-gamma")
-                .accountId(testAccountId)
-                .build();
+        ok(call(HttpMethod.PUT, "/api/v1/autoscaling/groups/" + group + "/capacity", Map.of("desiredCapacity", 3), admin));
+        List<Instance> three = running(group);
+        assertEquals(3, three.size());
 
-        HttpHeaders headers = new HttpHeaders();
-        headers.setContentType(MediaType.APPLICATION_JSON);
-        HttpEntity<ChaosRequestDTO> entity = new HttpEntity<>(req, headers);
+        ok(call(HttpMethod.PUT, "/api/v1/autoscaling/groups/" + group + "/capacity", Map.of("desiredCapacity", 1), admin));
+        assertEquals(1, running(group).size());
+        long stillAlive = three.stream().filter(i -> alive(i.getPid())).count();
+        assertEquals(1, stillAlive, "the two instances scaled in must have their processes stopped");
 
-        String url = baseUrl + "/api/v1/chaos/terminate-random-instance";
-        ResponseEntity<String> response = restTemplate.postForEntity(url, entity, String.class);
-
-        assertEquals(HttpStatus.OK, response.getStatusCode());
-        assertTrue(response.getBody().contains("TERMINATE_INSTANCE"));
-        assertTrue(response.getBody().contains("SELF_HEALING_COMPLETED"));
+        ResponseEntity<String> tooMany = call(HttpMethod.PUT, "/api/v1/autoscaling/groups/" + group + "/capacity",
+                Map.of("desiredCapacity", 9), admin);
+        assertEquals(HttpStatus.BAD_REQUEST, tooMany.getStatusCode(), "desired capacity cannot exceed max");
     }
 
     @Test
-    @DisplayName("R4.1: Chaos termination returns 400 Bad Request when no running instances exist")
-    void testChaosTermination_NoRunningInstances() {
-        // Only stopped or terminated instances
-        seedInstance("stopped-node", InstanceState.STOPPED, InstanceType.T2_MICRO, testAccountId);
-        seedInstance("terminated-node", InstanceState.TERMINATED, InstanceType.T2_MICRO, testAccountId);
+    void highCpuScalesOutAndSustainedLowCpuScalesIn() throws Exception {
+        String name = "asg-" + suffix();
+        ok(call(HttpMethod.POST, "/api/v1/autoscaling/groups", Map.of("name", name, "minSize", 1, "desiredCapacity", 1,
+                "maxSize", 3, "scaleUpCpu", 70.0, "scaleDownCpu", 20.0), admin));
+        groupsToDelete.add(name);
+        AutoScalingGroup group = autoScalingService.getGroup(ADMIN_ACCOUNT_ID, name);
 
-        String url = baseUrl + "/api/v1/chaos/terminate-random-instance";
-        ResponseEntity<String> response = restTemplate.postForEntity(url, null, String.class);
+        // CPU samples normally come from the health check; set them so the test is not timing-dependent.
+        running(name).forEach(i -> instanceRepository.recordUsage(i.getId(), 95.0, LocalDateTime.now()));
+        assertEquals(95.0, autoScalingService.applyScalingPolicy(group).orElseThrow());
+        group = autoScalingService.getGroup(ADMIN_ACCOUNT_ID, name);
+        assertEquals(2, group.getDesiredCapacity());
+        autoScalingService.reconcile(group);
+        assertEquals(2, running(name).size(), "scaling out launches a real instance");
 
-        assertEquals(HttpStatus.BAD_REQUEST, response.getStatusCode(),
-                "Must return 400 BAD_REQUEST when no running instances are found");
-    }
-
-    @Test
-    @DisplayName("R4.3: Chaos and Self-Healing broadcast task events over WebSocket")
-    void testWebSocketBroadcastOfChaosAndSelfHealingEvents() throws Exception {
-        seedInstance("asg-ws-node-1", InstanceState.RUNNING, InstanceType.T2_MICRO, testAccountId);
-
-        CountDownLatch latch = new CountDownLatch(1);
-        List<String> receivedMessages = new CopyOnWriteArrayList<>();
-
-        StandardWebSocketClient wsClient = new StandardWebSocketClient();
-        String wsUri = "ws://localhost:" + port + "/ws-events/tasks";
-
-        WebSocketSession session = wsClient.execute(new TextWebSocketHandler() {
-            @Override
-            public void handleTextMessage(WebSocketSession session, TextMessage message) {
-                receivedMessages.add(message.getPayload());
-                latch.countDown();
+        // One quiet sample is not enough to scale in; ten in a row are.
+        for (int i = 0; i < 10; i++) {
+            running(name).forEach(m -> instanceRepository.recordUsage(m.getId(), 5.0, LocalDateTime.now()));
+            autoScalingService.applyScalingPolicy(autoScalingService.getGroup(ADMIN_ACCOUNT_ID, name));
+            if (i < 9) {
+                assertEquals(2, autoScalingService.getGroup(ADMIN_ACCOUNT_ID, name).getDesiredCapacity(), "scaled in too early");
             }
-        }, wsUri).get(5, TimeUnit.SECONDS);
+        }
+        group = autoScalingService.getGroup(ADMIN_ACCOUNT_ID, name);
+        assertEquals(1, group.getDesiredCapacity());
+        autoScalingService.reconcile(group);
+        assertEquals(1, running(name).size());
+    }
 
-        try {
-            // Trigger chaos experiment
-            String url = baseUrl + "/api/v1/chaos/terminate-random-instance";
-            ResponseEntity<String> response = restTemplate.postForEntity(url, null, String.class);
-            assertEquals(HttpStatus.OK, response.getStatusCode());
+    @Test
+    void groupsBelongToTheirAccount() throws Exception {
+        String group = createGroup(1, 1, 1);
+        HttpHeaders other = registerAndLogIn("asg-other-" + suffix());
 
-            // Await WebSocket message
-            boolean received = latch.await(5, TimeUnit.SECONDS);
+        assertEquals(HttpStatus.NOT_FOUND, call(HttpMethod.GET, "/api/v1/autoscaling/groups/" + group, null, other).getStatusCode());
+        assertEquals(HttpStatus.NOT_FOUND, call(HttpMethod.DELETE, "/api/v1/autoscaling/groups/" + group, null, other).getStatusCode());
+        assertEquals(HttpStatus.NOT_FOUND, call(HttpMethod.POST,
+                "/api/v1/chaos/terminate-random-instance?autoScalingGroupId=" + group, null, other).getStatusCode());
+        Set<String> listed = new java.util.HashSet<>();
+        ok(call(HttpMethod.GET, "/api/v1/autoscaling/groups", null, other)).path("data").forEach(g -> listed.add(g.path("name").asText()));
+        assertFalse(listed.contains(group));
+    }
 
-            // Also verify task entities were registered in TaskRepository
-            List<Task> tasks = taskRepository.findAll();
-            assertFalse(tasks.isEmpty(), "Task records should be generated for chaos and self-healing operations");
+    @Test
+    void deletingAGroupTerminatesItsInstances() throws Exception {
+        String group = createGroup(2, 2, 2);
+        List<Instance> members = running(group);
 
-            boolean foundChaosTerminated = tasks.stream().anyMatch(t -> "CHAOS_INSTANCE_TERMINATED".equals(t.getType()));
-            boolean foundSelfHealing = tasks.stream().anyMatch(t -> "SELF_HEALING_RECOVERY".equals(t.getType()));
-            boolean foundCombined = tasks.stream().anyMatch(t -> "CHAOS_TERMINATE_AND_HEAL".equals(t.getType()));
-
-            assertTrue(foundChaosTerminated, "CHAOS_INSTANCE_TERMINATED task should be created and broadcast");
-            assertTrue(foundSelfHealing, "SELF_HEALING_RECOVERY task should be created and broadcast");
-            assertTrue(foundCombined, "CHAOS_TERMINATE_AND_HEAL task should be created and broadcast");
-
-        } finally {
-            if (session != null && session.isOpen()) {
-                session.close();
-            }
+        ok(call(HttpMethod.DELETE, "/api/v1/autoscaling/groups/" + group, null, admin));
+        groupsToDelete.remove(group);
+        for (Instance member : members) {
+            assertEquals(InstanceState.TERMINATED, instanceRepository.findById(member.getId()).orElseThrow().getState());
+            assertFalse(alive(member.getPid()));
         }
     }
 }

@@ -54,8 +54,17 @@ Keys and the first admin password are created on first start by `auth/ServerSecr
 
 ### IAM (`iam/`)
 - Every tenant has a 12-digit account id. The first user of an account is its root user; others are IAM users.
-- `PolicyEvaluator` reads AWS-style JSON policies (`Effect`, `Action`, `Resource`, with wildcards). An
-  explicit `Deny` always wins over an `Allow`.
+- `PolicyEvaluator` evaluates AWS-style JSON policies: an explicit `Deny` in any attached or inline policy
+  wins, then any `Allow`, otherwise the request is denied. It supports `Action`/`NotAction`,
+  `Resource`/`NotResource`, `*` and `?` wildcards (everything else literal), policy variables such as
+  `${aws:username}`, and the `String*`, `IpAddress`/`NotIpAddress` (CIDR, IPv4 and IPv6), `Bool`, `Date*` and
+  `Numeric*` condition operators with `IfExists`. Context keys come from the request: `aws:SourceIp` is the
+  client address, plus `aws:CurrentTime`, `aws:EpochTime`, `aws:SecureTransport`, `aws:username`,
+  `aws:userid`, `aws:PrincipalAccount`. It fails closed: an unparseable policy or an unknown condition
+  operator on a `Deny` counts as a deny. `validate` refuses such documents when an inline policy is saved.
+- `IamAuthorizer.require(action, resource)` is called at the top of every S3 (REST and wire), EC2, Lambda,
+  RDS, SQS/SNS and Auto Scaling handler. The account's root user and calls the server makes itself
+  (scheduled jobs) are not checked; a denied call is audited and answered with `403`.
 - Access keys: the id is public, the secret is shown once, then stored both as a BCrypt hash and encrypted
   (so signatures can be verified).
 - Important actions are written to the audit log (`monitoring_audit_logs`) by `audit/AuditService`.
@@ -70,6 +79,13 @@ Keys and the first admin password are created on first start by `auth/ServerSecr
   (`InstanceStateRaceIntegrationTest` checks it). Starting a running instance or stopping a stopped one
   changes nothing, as on AWS.
 - IAM policies are evaluated for the caller, not for the user who launched the instance.
+- `InstanceHealthMonitor` checks every `RUNNING` instance (`minicloud.compute.health-check-interval-ms`,
+  default 10 s; `minicloud.compute.health-check.enabled`). A process that exited with status 0 makes the
+  instance `STOPPED`, any other exit or a vanished process `FAILED`, and an `InstanceFailedEvent` is
+  published. For a live process, `InstanceCpuSampler` measures CPU time used since the last check
+  (including child processes) and publishes an `InstanceCpuSampledEvent`.
+- `LocalProcessRuntime.exec` reads stdout and stderr on their own threads while the command runs, so
+  output larger than the pipe buffer cannot block it; each stream keeps at most `maxOutputBytes`.
 - `RuntimeFactory` picks where an instance runs. With `minicloud.execution.mode=AUTO` (the default) it uses
   Docker (`alpine` containers) if `docker info` succeeds, otherwise a local process. `LOCAL`, `DOCKER` and
   `MOCK` force one choice.
@@ -83,6 +99,11 @@ Keys and the first admin password are created on first start by `auth/ServerSecr
   `InputStream`, so memory use does not grow with file size
   ([ADR-004](adr/ADR-004-byte-range-streaming.md)).
 - `AwsS3WireController` maps the path-style S3 XML API (`/s3/{bucket}/{key}`) onto the same storage service.
+  As on S3, `PutObject` needs an existing bucket (`NoSuchBucket`), `DeleteBucket` refuses a bucket that still
+  holds objects (`409 BucketNotEmpty`), and listings come in UTF-8 key order, paged with `marker` (v1) or
+  `continuation-token` (v2, `list-type=2`).
+- A bucket's object count and total size are recounted from `storage_objects` after every write and
+  delete, so overwriting a key does not inflate them.
 - `WebsiteController` serves a bucket as a static website under `/api/v1/site/{bucket}/` without a login,
   once its owner has turned website hosting on. Only the owner can turn it on.
 - A public-read bucket can be listed and downloaded by other accounts; uploads and deletes always need the
@@ -115,8 +136,15 @@ Keys and the first admin password are created on first start by `auth/ServerSecr
   with the instance.
 
 ### Networking (`route/`)
-- VPCs and subnets (`vpc_networks`, `vpc_subnets`), network ACLs (`CidrMatcher`), Route 53 style hosted
-  zones and records.
+- VPCs and subnets (`vpc_networks`, `vpc_subnets`), security groups and network ACLs. `CidrMatcher`
+  matches IPv4 and IPv6 literals (an IPv4-mapped IPv6 client counts as IPv4) and never resolves names.
+  The proxy checks the subnet's network ACL (rules in number order, first match wins) and the target's
+  security group (any ingress rule covering protocol, port and source CIDR) against the real client address.
+- `Route53Service`: hosted zones per account; A, AAAA, CNAME, TXT and MX records are validated (the value
+  must fit the type, the name must be inside the zone, a CNAME cannot share its name). `resolve` answers
+  from the most specific zone, prefers exact names over `*.` wildcards, follows CNAME chains (8 hops at
+  most) and returns `NOERROR`, `NODATA` or `NXDOMAIN`. A proxy target whose host is in one of the route
+  owner's zones is resolved there first.
 - `ProxyService` is a small application load balancer. `POST /routes` registers a target with a host
   pattern or a path prefix; requests to `/proxy/...` are forwarded to the caller's own matching route, and
   targets are health-checked every 30 seconds.
@@ -127,23 +155,38 @@ Keys and the first admin password are created on first start by `auth/ServerSecr
   not followed, and the caller's `Authorization` and `Cookie` headers are never forwarded.
 
 ### Messaging (`messaging/`)
-- `SqsService`: standard and FIFO queues in memory, visibility timeouts (checked every second),
-  deduplication and dead-letter queues.
+- `SqsService`: per-account queues in memory. FIFO queues need a message group id, deliver each group in
+  send order and hold back a group while one of its messages is in flight; a repeated deduplication id
+  (or, without one, the same body) within 5 minutes is dropped and answered with the first message's id.
+  Visibility timeouts are checked every second: an expired message returns to its place in the queue, or
+  goes to the dead-letter queue (same account, same kind) after `maxReceiveCount` receives.
 - `LockFreeRingBufferQueue`: a bounded multi-producer, multi-consumer queue that uses `AtomicLong`
   cursors and compare-and-swap instead of locks ([ADR-003](adr/ADR-003-lock-free-ring-buffer.md)).
-- `SnsService`: topics that fan out to queues, webhooks and functions.
+- `SnsService`: per-account topics that fan out to `sqs` queues, `lambda` functions (with an SNS event)
+  and `http` endpoints (the SNS JSON envelope, sent to the address `ProxyTargetPolicy` checked). Publish
+  reports how many deliveries succeeded and failed. ARNs of other accounts are refused.
 
 ### Monitoring (`monitoring/`, `websocket/`)
 - Host metrics are read with OSHI and saved every 60 seconds (`system_metrics`); `/api/v1/monitoring`
   returns live JVM and host numbers.
-- `AlarmEvaluator` checks alarms every 30 seconds; `AutoScalingService` replaces missing instances
-  (interval `minicloud.autoscaling.eval-interval-ms`, default 60 seconds).
+- `AlarmEvaluator` checks alarms every 30 seconds. `system_metrics` rows hold real host RAM and disk
+  totals, JVM heap, process uptime and the number of API requests and 5xx answers since the last row
+  (`RequestCounter`).
+- `AutoScalingService` (`/api/v1/autoscaling/groups`, table `auto_scaling_groups`) keeps each group between
+  its min and max size. Every `minicloud.autoscaling.eval-interval-ms` (default 15 s) it health-checks the
+  members, terminates unhealthy ones, launches instances up to the desired capacity and terminates the
+  newest extras; it scales out by one when the members' average measured CPU is above the group's
+  threshold and in by one after a run of low samples. Every action is kept in the group's activity log.
+- `ChaosService` kills the process tree of a random running instance of the caller (or of one group),
+  then runs the health check and the group's reconcile at once and reports whether a replacement came up.
 - Two WebSocket feeds: `/ws-events/tasks` (background task progress, filtered to the user's account) and
   `/ws-events/metrics`.
 
 ### Billing (`billing/`) and benchmarks (`benchmark/`)
 - `BillingService` prices running resources every minute from an instance-type price table and produces
-  summaries, rightsizing advice (instances under 10% average CPU) and CSV/JSON exports.
+  summaries, rightsizing advice and CSV/JSON exports. Rightsizing uses each instance's own CPU samples
+  from the health monitor (the last 60); an instance under 10% average gets a smaller type suggested, and an
+  instance that has not been measured yet gets no advice.
 - `PlatformBenchmark` times real operations on the running server (JWT, SigV4, AES-GCM, queue, disk) and
   reports throughput and latency percentiles. Only one benchmark runs at a time.
 
@@ -169,6 +212,7 @@ Hibernate runs in `validate` mode, so the entities and the migrations must agree
 | `V2__…`, `V3__…` | Empty (`SELECT 1`): their changes were folded into V1. The files stay so databases that already applied them still pass Flyway validation |
 | `V4__align_schema_with_entities.sql` | Brings the tables in line with the JPA entities |
 | `V5__encrypted_access_key_secrets.sql` | Stores access-key secrets encrypted for SigV4 checks |
+| `V6__auto_scaling_groups.sql` | Auto Scaling groups, and the group an instance belongs to |
 
 The default database is an H2 file (`minicloud-data/db/`). The `postgres` profile
 (`application-postgres.properties`) switches to PostgreSQL with the same migrations.

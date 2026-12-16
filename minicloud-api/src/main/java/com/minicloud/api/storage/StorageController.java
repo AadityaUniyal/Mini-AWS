@@ -1,5 +1,6 @@
 package com.minicloud.api.storage;
 
+import com.minicloud.api.iam.IamAuthorizer;
 import com.minicloud.api.auth.SecurityUtils;
 import com.minicloud.api.auth.UserPrincipal;
 import com.minicloud.api.domain.Bucket;
@@ -50,6 +51,8 @@ import java.util.stream.Collectors;
 @SecurityRequirement(name = "BearerAuth")
 public class StorageController {
 
+    private final IamAuthorizer iam;
+
     private final BucketRepository bucketRepository;
     private final ObjectRepository objectRepository;
     private final StorageService storageService;
@@ -64,6 +67,7 @@ public class StorageController {
     @GetMapping("/buckets")
     @Operation(summary = "List all buckets for current authenticated account")
     public ResponseEntity<ApiResponse<List<BucketResponse>>> listCurrentBuckets() {
+        iam.require("s3:ListAllMyBuckets", "*");
         UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
         List<Bucket> buckets = principal.getAccountId() != null
                 ? bucketRepository.findByAccountId(principal.getAccountId())
@@ -82,6 +86,7 @@ public class StorageController {
     public ResponseEntity<ApiResponse<List<ObjectResponse>>> listObjects(
             @PathVariable String name,
             @RequestParam(required = false) UUID userId) {
+        iam.require("s3:ListBucket", IamAuthorizer.s3Bucket(name));
 
         Bucket bucket = resolveBucket(name, userId, Access.READ);
 
@@ -100,21 +105,18 @@ public class StorageController {
             @PathVariable String name,
             @PathVariable String key,
             @RequestParam(required = false) UUID userId) {
+        iam.require("s3:DeleteObject", IamAuthorizer.s3Object(name, key));
 
         final String normalizedKey = key.startsWith("/") ? key.substring(1) : key;
         Bucket bucket = resolveBucket(name, userId, Access.WRITE);
 
         StorageObject obj = objectRepository.findByBucketIdAndObjectKey(bucket.getId(), normalizedKey)
-                .orElseThrow(() -> new RuntimeException("Object not found: " + normalizedKey));
+                .orElseThrow(() -> new com.minicloud.api.exception.ResourceNotFoundException("Object not found: " + normalizedKey));
 
         storageService.deleteObject(obj.getLocalPath());
         objectRepository.delete(obj);
 
-        // Update bucket usage counts
-        bucket.setTotalSizeBytes(Math.max(0, bucket.getTotalSizeBytes() - obj.getSizeBytes()));
-        bucket.setObjectCount(Math.max(0, bucket.getObjectCount() - 1));
-        bucket.setLastAccessed(LocalDateTime.now());
-        bucketRepository.save(bucket);
+        refreshUsage(bucket);
 
         String username = SecurityUtils.getAuthenticatedUsername();
         auditService.recordSuccess(username, "S3", "DeleteObject", name + "/" + normalizedKey);
@@ -130,6 +132,7 @@ public class StorageController {
             @RequestParam String name,
             @RequestParam(required = false) UUID userId,
             @RequestParam(required = false, defaultValue = "0") Integer retentionDays) throws IOException {
+        iam.require("s3:CreateBucket", IamAuthorizer.s3Bucket(name));
 
         UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
         UUID effectiveUserId = principal.getUserId() != null ? principal.getUserId() : userId;
@@ -160,6 +163,7 @@ public class StorageController {
     @GetMapping("/buckets/user/{userId}")
     @Operation(summary = "List the buckets a user of your account created")
     public ResponseEntity<ApiResponse<List<BucketResponse>>> listBuckets(@PathVariable UUID userId) {
+        iam.require("s3:ListAllMyBuckets", "*");
         String account = SecurityUtils.getAuthenticatedAccountId();
         List<BucketResponse> buckets = bucketRepository.findByUserId(userId).stream()
                 .filter(b -> account.equals(b.getAccountId()))
@@ -175,6 +179,7 @@ public class StorageController {
     public ResponseEntity<ApiResponse<String>> deleteBucket(
             @PathVariable String name,
             @RequestParam(required = false) UUID userId) {
+        iam.require("s3:DeleteBucket", IamAuthorizer.s3Bucket(name));
 
         Bucket bucket = resolveBucket(name, userId, Access.WRITE);
 
@@ -205,6 +210,7 @@ public class StorageController {
             @RequestParam(required = false) UUID userId,
             @RequestParam("file") MultipartFile file,
             @RequestParam(required = false) Map<String, String> metadata) throws IOException {
+        iam.require("s3:PutObject", IamAuthorizer.s3Object(name, file.getOriginalFilename()));
 
         Bucket bucket = resolveBucket(name, userId, Access.WRITE);
 
@@ -241,11 +247,8 @@ public class StorageController {
                         .build();
                 objectRepository.save(obj);
 
-                // Update bucket usage
-                bucket.setTotalSizeBytes(bucket.getTotalSizeBytes() + size);
-                bucket.setObjectCount(bucket.getObjectCount() + 1);
-                bucket.setLastAccessed(LocalDateTime.now());
-                bucketRepository.save(bucket);
+                // Recount rather than add: an upload to an existing key replaces that object.
+                refreshUsage(bucket);
 
                 String username = principal.getUsername();
                 auditService.recordSuccess(username, "S3", "PutObject", name + "/" + objectKey);
@@ -273,12 +276,13 @@ public class StorageController {
             @PathVariable String name,
             @PathVariable String key,
             @RequestParam(required = false) UUID userId) throws IOException {
+        iam.require("s3:GetObject", IamAuthorizer.s3Object(name, key));
 
         final String normalizedKey = key.startsWith("/") ? key.substring(1) : key;
         Bucket bucket = resolveBucket(name, userId, Access.READ);
 
         StorageObject obj = objectRepository.findByBucketIdAndObjectKey(bucket.getId(), normalizedKey)
-                .orElseThrow(() -> new RuntimeException("Object not found: " + normalizedKey));
+                .orElseThrow(() -> new com.minicloud.api.exception.ResourceNotFoundException("Object not found: " + normalizedKey));
 
         InputStream inputStream;
         if (obj.getLocalPath() != null && new java.io.File(obj.getLocalPath()).exists()) {
@@ -309,6 +313,7 @@ public class StorageController {
     @PostMapping("/triggers")
     @Operation(summary = "Create an S3 event notification trigger pointing to a Lambda function")
     public ResponseEntity<ApiResponse<TriggerResponse>> createTrigger(@RequestBody CreateTriggerRequest request) {
+        iam.require("s3:PutBucketNotification", IamAuthorizer.s3Bucket(request.bucketName()));
         return ResponseEntity.status(HttpStatus.CREATED)
                 .body(ApiResponse.ok("Trigger created", s3TriggerService.createTrigger(request)));
     }
@@ -316,6 +321,7 @@ public class StorageController {
     @GetMapping("/triggers/{id}")
     @Operation(summary = "Get an S3 Lambda trigger by ID")
     public ResponseEntity<ApiResponse<TriggerResponse>> getTriggerById(@PathVariable UUID id) {
+        iam.require("s3:GetBucketNotification", "*");
         return ResponseEntity.ok(ApiResponse.ok("Trigger retrieved", s3TriggerService.toResponse(s3TriggerService.getTrigger(id))));
     }
 
@@ -323,18 +329,21 @@ public class StorageController {
     @Operation(summary = "List triggers with optional bucketName query parameter")
     public ResponseEntity<ApiResponse<List<TriggerResponse>>> listTriggersWithParam(
             @RequestParam(required = false) String bucketName) {
+        iam.require("s3:GetBucketNotification", "*");
         return ResponseEntity.ok(ApiResponse.ok(s3TriggerService.listTriggers(bucketName)));
     }
 
     @GetMapping("/buckets/{bucketName}/triggers")
     @Operation(summary = "List all event triggers configured for a bucket")
     public ResponseEntity<ApiResponse<List<TriggerResponse>>> listTriggers(@PathVariable String bucketName) {
+        iam.require("s3:GetBucketNotification", "*");
         return ResponseEntity.ok(ApiResponse.ok(s3TriggerService.listTriggers(bucketName)));
     }
 
     @DeleteMapping("/triggers/{id}")
     @Operation(summary = "Delete an S3 Lambda trigger")
     public ResponseEntity<Void> deleteTrigger(@PathVariable UUID id) {
+        iam.require("s3:PutBucketNotification", "*");
         s3TriggerService.deleteTrigger(id);
         return ResponseEntity.noContent().build();
     }
@@ -354,6 +363,14 @@ public class StorageController {
         }
         SecurityUtils.validateAccountOwnership(bucket.getAccountId());
         return bucket;
+    }
+
+    private void refreshUsage(Bucket bucket) {
+        objectRepository.flush();
+        bucket.setObjectCount(objectRepository.countByBucketId(bucket.getId()));
+        bucket.setTotalSizeBytes(objectRepository.sumSizeByBucketId(bucket.getId()));
+        bucket.setLastAccessed(LocalDateTime.now());
+        bucketRepository.save(bucket);
     }
 
     private BucketResponse toBucketResponse(Bucket bucket, long objectCount, long totalSize) {

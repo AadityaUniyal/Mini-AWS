@@ -35,6 +35,10 @@ public class Instance {
     private String accountId; // 12-digit account ID
     private UUID subnetId;
     private UUID securityGroupId;
+
+    /** The Auto Scaling group that launched this instance, or null. */
+    @Column(name = "auto_scaling_group_id")
+    private UUID autoScalingGroupId;
     private String privateIp;
     private String publicIp;
 

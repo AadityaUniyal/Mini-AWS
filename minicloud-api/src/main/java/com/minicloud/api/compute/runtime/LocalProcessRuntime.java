@@ -60,13 +60,17 @@ public class LocalProcessRuntime implements ComputeRuntime {
                     .statusMessage("RUNNING")
                     .build();
         }
-        return RuntimeStatus.builder().running(false).statusMessage("STOPPED").build();
+        Integer exit = p != null ? p.exitValue() : null;
+        return RuntimeStatus.builder().running(false).exitCode(exit)
+                .statusMessage(p == null ? "NO_PROCESS" : "EXITED").build();
     }
 
     @Override
     public void stop(RuntimeHandle handle) {
         Process p = runningProcesses.remove(handle.getInstanceId());
         if (p != null && p.isAlive()) {
+            // The command runs under a shell; stop what the shell started too, or it lives on orphaned.
+            p.descendants().forEach(ProcessHandle::destroy);
             p.destroy();
         }
     }
@@ -75,6 +79,7 @@ public class LocalProcessRuntime implements ComputeRuntime {
     public void terminate(RuntimeHandle handle) {
         Process p = runningProcesses.remove(handle.getInstanceId());
         if (p != null && p.isAlive()) {
+            p.descendants().forEach(ProcessHandle::destroyForcibly);
             p.destroyForcibly();
         }
     }
@@ -94,25 +99,30 @@ public class LocalProcessRuntime implements ComputeRuntime {
 
         try {
             Process process = pb.start();
+            process.getOutputStream().close();
+            // Read both pipes while the command runs: a command that writes more than the pipe
+            // buffer would otherwise block forever and be reported as a timeout.
+            int limit = command.getMaxOutputBytes() > 0 ? command.getMaxOutputBytes() : CappedReader.MAX_OUTPUT_BYTES;
+            CappedReader out = CappedReader.start(process.getInputStream(), "exec-stdout-" + process.pid(), limit);
+            CappedReader err = CappedReader.start(process.getErrorStream(), "exec-stderr-" + process.pid(), limit);
             boolean finished = process.waitFor(command.getTimeoutSeconds(), TimeUnit.SECONDS);
             if (!finished) {
+                process.descendants().forEach(ProcessHandle::destroyForcibly);
                 process.destroyForcibly();
+                process.waitFor(5, TimeUnit.SECONDS);
                 return CommandResult.builder()
                         .timedOut(true)
                         .exitCode(124)
-                        .stdout("")
+                        .stdout(out.text(2_000))
                         .stderr("Command timed out after " + command.getTimeoutSeconds() + " seconds")
                         .durationMs(System.currentTimeMillis() - start)
                         .build();
             }
 
-            String stdout = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            String stderr = new String(process.getErrorStream().readAllBytes(), StandardCharsets.UTF_8);
-
             return CommandResult.builder()
                     .exitCode(process.exitValue())
-                    .stdout(stdout != null ? stdout : "")
-                    .stderr(stderr != null ? stderr : "")
+                    .stdout(out.text(10_000))
+                    .stderr(err.text(10_000))
                     .durationMs(System.currentTimeMillis() - start)
                     .build();
         } catch (Exception e) {
@@ -123,6 +133,57 @@ public class LocalProcessRuntime implements ComputeRuntime {
                     .stderr(e.getMessage() != null ? e.getMessage() : "Execution failed")
                     .durationMs(System.currentTimeMillis() - start)
                     .build();
+        }
+    }
+
+    /** Drains a process stream on its own thread, keeping at most {@code limit} bytes of it. */
+    static final class CappedReader {
+        static final int MAX_OUTPUT_BYTES = 1024 * 1024;
+
+        private final java.io.ByteArrayOutputStream kept = new java.io.ByteArrayOutputStream();
+        private final Thread thread;
+        private final int limit;
+        private volatile boolean truncated;
+
+        private CappedReader(java.io.InputStream in, String name, int limit) {
+            this.limit = Math.min(limit, MAX_OUTPUT_BYTES);
+            thread = new Thread(() -> drain(in), name);
+            thread.setDaemon(true);
+        }
+
+        static CappedReader start(java.io.InputStream in, String name, int limit) {
+            CappedReader reader = new CappedReader(in, name, limit);
+            reader.thread.start();
+            return reader;
+        }
+
+        private void drain(java.io.InputStream in) {
+            byte[] buffer = new byte[8192];
+            try (in) {
+                int n;
+                while ((n = in.read(buffer)) != -1) {
+                    synchronized (kept) {
+                        int room = limit - kept.size();
+                        if (room > 0) {
+                            kept.write(buffer, 0, Math.min(room, n));
+                        }
+                        if (n > room) {
+                            truncated = true;   // keep reading so the process never blocks on a full pipe
+                        }
+                    }
+                }
+            } catch (java.io.IOException ignored) {
+                // the process was killed or closed its end
+            }
+        }
+
+        /** What was read, after waiting up to {@code waitMs} for the stream to end. */
+        String text(long waitMs) throws InterruptedException {
+            thread.join(waitMs);
+            synchronized (kept) {
+                String text = kept.toString(StandardCharsets.UTF_8);
+                return truncated ? text + "\n[output truncated after " + limit + " bytes]" : text;
+            }
         }
     }
 }

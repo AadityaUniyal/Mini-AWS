@@ -1,6 +1,7 @@
 package com.minicloud.api.monitoring;
 
 import com.minicloud.api.audit.AuditService;
+import com.minicloud.api.auth.AccountGuard;
 import com.minicloud.api.auth.SecurityUtils;
 import com.minicloud.api.auth.UserPrincipal;
 import com.minicloud.api.domain.AuditLog;
@@ -22,30 +23,20 @@ import java.util.List;
 public class AuditLogController {
 
     private final AuditService auditService;
+    private final AccountGuard accountGuard;
 
     @GetMapping
     @Operation(summary = "Get recent audit logs for authenticated account")
     public ResponseEntity<ApiResponse<List<AuditLog>>> getAuditLogs(
             @RequestParam(defaultValue = "50") int limit) {
-        return ResponseEntity.ok(ApiResponse.ok(auditService.getRecentLogs()));
-    }
-
-    @PostMapping("/record")
-    @Operation(summary = "Record a new audit log entry (Internal usage)")
-    public ResponseEntity<ApiResponse<String>> recordLog(
-            @RequestParam String username,
-            @RequestParam String service,
-            @RequestParam String action,
-            @RequestParam(required = false) String resource,
-            @RequestParam String status,
-            @RequestParam(required = false) String details) {
-        auditService.recordAction(username, service, action, resource, status, details);
-        return ResponseEntity.ok(ApiResponse.ok("Audit log recorded"));
+        List<AuditLog> logs = auditService.getRecentLogs();
+        return ResponseEntity.ok(ApiResponse.ok(logs.subList(0, Math.min(Math.max(limit, 1), logs.size()))));
     }
 
     @GetMapping("/user/{username}")
     @Operation(summary = "Get audit logs for a specific user")
     public ResponseEntity<ApiResponse<List<AuditLog>>> getLogsForUser(@PathVariable String username) {
+        accountGuard.requireUserInCallerAccount(username);
         return ResponseEntity.ok(ApiResponse.ok(auditService.getLogsForUser(username)));
     }
 
@@ -57,7 +48,7 @@ public class AuditLogController {
     }
 
     @GetMapping("/recent")
-    @Operation(summary = "Get recent audit logs across all services")
+    @Operation(summary = "Get recent audit logs for the authenticated account")
     public ResponseEntity<ApiResponse<List<AuditLog>>> getRecentLogs() {
         return ResponseEntity.ok(ApiResponse.ok(auditService.getRecentLogs()));
     }

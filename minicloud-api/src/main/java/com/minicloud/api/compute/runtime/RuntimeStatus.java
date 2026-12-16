@@ -16,4 +16,6 @@ public class RuntimeStatus {
     private double cpuUsagePercent;
     private double memoryUsageMb;
     private String statusMessage;
+    /** The exit code once the process has ended, when the runtime knows it. */
+    private Integer exitCode;
 }

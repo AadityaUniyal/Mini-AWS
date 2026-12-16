@@ -1,5 +1,6 @@
 package com.minicloud.api.monitoring.logs;
 
+import com.minicloud.api.auth.SecurityUtils;
 import com.minicloud.api.domain.LogEvent;
 import com.minicloud.api.domain.LogStream;
 import com.minicloud.api.dto.ApiResponse;
@@ -25,6 +26,7 @@ public class LogsController {
     @GetMapping("/streams/{accountId}")
     @Operation(summary = "Get log streams for an account")
     public ResponseEntity<ApiResponse<List<Map<String, Object>>>> getLogStreams(@PathVariable String accountId) {
+        SecurityUtils.validateAccountOwnership(accountId);
         List<LogStream> streams = logService.getLogStreams(accountId);
         List<Map<String, Object>> data = streams.stream().map(s -> Map.<String, Object>of(
                 "id", s.getId().toString(),
@@ -38,6 +40,7 @@ public class LogsController {
     @GetMapping("/events/{streamId}")
     @Operation(summary = "Get log events for a stream")
     public ResponseEntity<ApiResponse<List<LogEvent>>> getLogEvents(@PathVariable UUID streamId) {
+        SecurityUtils.validateAccountOwnership(logService.getStream(streamId).getAccountId());
         List<LogEvent> events = logService.getLogEvents(streamId);
         return ResponseEntity.ok(ApiResponse.ok("Log events retrieved", events));
     }

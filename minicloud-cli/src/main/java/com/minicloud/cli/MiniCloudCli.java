@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.minicloud.cli.commands.AuthCommand;
 import com.minicloud.cli.commands.BenchCommand;
 import com.minicloud.cli.commands.BillingCommand;
+import com.minicloud.cli.commands.AutoScalingCommand;
 import com.minicloud.cli.commands.ChaosCommand;
 import com.minicloud.cli.commands.ConfigCommand;
 import com.minicloud.cli.commands.Ec2Command;
@@ -49,6 +50,7 @@ import java.util.Properties;
                 S3Command.class,
                 LambdaCommand.class,
                 BillingCommand.class,
+                AutoScalingCommand.class,
                 ChaosCommand.class,
                 WatchCommand.class,
                 BenchCommand.class,

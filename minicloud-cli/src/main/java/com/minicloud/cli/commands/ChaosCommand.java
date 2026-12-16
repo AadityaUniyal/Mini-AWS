@@ -13,14 +13,16 @@ import java.util.List;
 public class ChaosCommand {
 
     @Command(name = "terminate-random", description = {
-            "Terminate one random running instance, then report whether",
-            "the auto-scaling group noticed and launched a replacement."})
+            "Kill the process of one random running instance, then report",
+            "whether the health check noticed and the Auto Scaling group",
+            "launched a replacement. Without --asg any running instance of",
+            "your account may be picked, and nothing replaces it."})
     static class TerminateRandom extends BaseCommand {
 
-        @Option(names = "--asg", paramLabel = "NAME", description = "Only pick instances whose name contains this group name.")
+        @Option(names = "--asg", paramLabel = "NAME", description = "Pick from this Auto Scaling group (name or id).")
         String autoScalingGroup;
 
-        @Option(names = "--group", paramLabel = "NAME", description = "Same filter, by plain group name, when no --asg is given.")
+        @Option(names = "--group", paramLabel = "NAME", hidden = true, description = "Old spelling of --asg.")
         String groupName;
 
         @Override
@@ -39,8 +41,8 @@ public class ChaosCommand {
             }
             JsonNode victim = result.path("terminatedInstance");
             out().heading("Chaos experiment " + out().state(text(result, "status")));
-            out().field("Terminated", text(victim, "name") + " (" + text(victim, "id") + ")");
-            out().field("Previous state", out().state(text(victim, "previousState")));
+            out().field("Killed", text(victim, "name") + " (" + text(victim, "id") + ")");
+            out().field("Now", out().state(text(victim, "newState")));
             out().field("Group", text(result, "autoScalingGroupId"));
             out().field("Deficit detected", result.path("deficitDetected").asBoolean() ? "yes" : "no");
             out().field("Replacement", text(result, "replacementInstanceId"));

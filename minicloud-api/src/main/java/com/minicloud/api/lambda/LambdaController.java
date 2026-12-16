@@ -1,5 +1,6 @@
 package com.minicloud.api.lambda;
 
+import com.minicloud.api.iam.IamAuthorizer;
 import com.minicloud.api.auth.SecurityUtils;
 import com.minicloud.api.auth.UserPrincipal;
 import com.minicloud.api.domain.Function;
@@ -26,6 +27,8 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 @Tag(name = "MiniLambda", description = "Serverless function execution (AWS Lambda equivalent)")
 public class LambdaController {
+
+    private final IamAuthorizer iam;
 
     private final FunctionManagementService managementService;
     private final LambdaExecutionService    executionService;
@@ -83,6 +86,7 @@ public class LambdaController {
     @Operation(summary = "Register a new serverless function")
     public ResponseEntity<Map<String, Object>> createFunction(
             @RequestBody CreateFunctionRequest req) {
+        iam.require("lambda:CreateFunction", IamAuthorizer.lambdaFunction(SecurityUtils.getAuthenticatedAccountId(), req.name()));
 
         UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
         UUID userId = principal.getUserId();
@@ -125,6 +129,7 @@ public class LambdaController {
     @SecurityRequirement(name = "BearerAuth")
     @Operation(summary = "List all serverless functions for current account")
     public ResponseEntity<Map<String, Object>> listFunctions() {
+        iam.require("lambda:ListFunctions", "*");
         UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
         List<FunctionResponse> list = managementService.listForAccount(principal.getAccountId())
                 .stream()
@@ -136,6 +141,7 @@ public class LambdaController {
     @SecurityRequirement(name = "BearerAuth")
     @Operation(summary = "Get function details by name")
     public ResponseEntity<Map<String, Object>> getFunction(@PathVariable String name) {
+        iam.require("lambda:GetFunction", IamAuthorizer.lambdaFunction(SecurityUtils.getAuthenticatedAccountId(), name));
         Function fn = managementService.getByName(name);
         SecurityUtils.validateAccountOwnership(fn.getAccountId());
         return ResponseEntity.ok(Map.of("data", toResponse(fn)));
@@ -147,6 +153,7 @@ public class LambdaController {
     public ResponseEntity<Map<String, Object>> updateFunction(
             @PathVariable String name,
             @RequestBody UpdateFunctionRequest req) {
+        iam.require("lambda:UpdateFunctionConfiguration", IamAuthorizer.lambdaFunction(SecurityUtils.getAuthenticatedAccountId(), name));
 
         Function fn = managementService.getByName(name);
         SecurityUtils.validateAccountOwnership(fn.getAccountId());
@@ -163,6 +170,7 @@ public class LambdaController {
     @SecurityRequirement(name = "BearerAuth")
     @Operation(summary = "Delete a function by name")
     public ResponseEntity<Map<String, Object>> deleteFunction(@PathVariable String name) {
+        iam.require("lambda:DeleteFunction", IamAuthorizer.lambdaFunction(SecurityUtils.getAuthenticatedAccountId(), name));
         Function fn = managementService.getByName(name);
         SecurityUtils.validateAccountOwnership(fn.getAccountId());
         managementService.delete(name);
@@ -174,6 +182,7 @@ public class LambdaController {
     @SecurityRequirement(name = "BearerAuth")
     @Operation(summary = "Disable a function (prevents future invocations)")
     public ResponseEntity<Map<String, Object>> disableFunction(@PathVariable String name) {
+        iam.require("lambda:UpdateFunctionConfiguration", IamAuthorizer.lambdaFunction(SecurityUtils.getAuthenticatedAccountId(), name));
         Function fn = managementService.getByName(name);
         SecurityUtils.validateAccountOwnership(fn.getAccountId());
         managementService.setStatus(name, Function.FunctionStatus.DISABLED);
@@ -184,6 +193,7 @@ public class LambdaController {
     @SecurityRequirement(name = "BearerAuth")
     @Operation(summary = "Enable a previously disabled function")
     public ResponseEntity<Map<String, Object>> enableFunction(@PathVariable String name) {
+        iam.require("lambda:UpdateFunctionConfiguration", IamAuthorizer.lambdaFunction(SecurityUtils.getAuthenticatedAccountId(), name));
         Function fn = managementService.getByName(name);
         SecurityUtils.validateAccountOwnership(fn.getAccountId());
         managementService.setStatus(name, Function.FunctionStatus.ACTIVE);
@@ -199,6 +209,7 @@ public class LambdaController {
             @PathVariable String name,
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size) {
+        iam.require("logs:GetLogEvents", IamAuthorizer.lambdaFunction(SecurityUtils.getAuthenticatedAccountId(), name));
 
         Function fn = managementService.getByName(name);
         SecurityUtils.validateAccountOwnership(fn.getAccountId());
@@ -219,6 +230,7 @@ public class LambdaController {
     public ResponseEntity<String> invoke(
             @PathVariable String name,
             @RequestBody(required = false) String payload) {
+        iam.require("lambda:InvokeFunction", IamAuthorizer.lambdaFunction(SecurityUtils.getAuthenticatedAccountId(), name));
 
         if (payload != null && payload.length() > 1_048_576) {
             return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body("Payload exceeds 1MB limit");
@@ -244,6 +256,7 @@ public class LambdaController {
     public ResponseEntity<Map<String, Object>> invokeJson(
             @PathVariable String name,
             @RequestBody(required = false) String payload) {
+        iam.require("lambda:InvokeFunction", IamAuthorizer.lambdaFunction(SecurityUtils.getAuthenticatedAccountId(), name));
 
         UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
         Function fn = managementService.getByName(name);
@@ -270,6 +283,7 @@ public class LambdaController {
     @Operation(summary = "Register an S3 to Lambda event trigger")
     public ResponseEntity<com.minicloud.api.dto.ApiResponse<TriggerResponse>> createLambdaTrigger(
             @RequestBody CreateTriggerRequest req) {
+        iam.require("s3:PutBucketNotification", IamAuthorizer.s3Bucket(req.bucketName()));
         TriggerResponse resp = triggerService.createTrigger(req);
         return ResponseEntity.status(HttpStatus.CREATED)
                 .body(com.minicloud.api.dto.ApiResponse.ok("Trigger created", resp));
@@ -279,6 +293,7 @@ public class LambdaController {
     @Operation(summary = "List S3 to Lambda triggers with optional bucket filter")
     public ResponseEntity<com.minicloud.api.dto.ApiResponse<List<TriggerResponse>>> listLambdaTriggers(
             @RequestParam(required = false) String bucketName) {
+        iam.require("s3:GetBucketNotification", "*");
         List<TriggerResponse> list = triggerService.listTriggers(bucketName);
         return ResponseEntity.ok(com.minicloud.api.dto.ApiResponse.ok(list));
     }
@@ -286,6 +301,7 @@ public class LambdaController {
     @DeleteMapping("/triggers/{id}")
     @Operation(summary = "Delete an S3 to Lambda trigger")
     public ResponseEntity<com.minicloud.api.dto.ApiResponse<String>> deleteLambdaTrigger(@PathVariable UUID id) {
+        iam.require("s3:PutBucketNotification", "*");
         triggerService.deleteTrigger(id);
         return ResponseEntity.ok(com.minicloud.api.dto.ApiResponse.ok("Trigger deleted", id.toString()));
     }

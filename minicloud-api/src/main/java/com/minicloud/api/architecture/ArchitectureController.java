@@ -1,5 +1,6 @@
 package com.minicloud.api.architecture;
 
+import com.minicloud.api.auth.SecurityUtils;
 import com.minicloud.api.dto.ApiResponse;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -23,7 +24,7 @@ public class ArchitectureController {
     @GetMapping("/topology")
     @Operation(summary = "Get current infrastructure topology graph (nodes and edges)")
     public ResponseEntity<ApiResponse<Map<String, Object>>> getTopology() {
-        return ResponseEntity.ok(ApiResponse.ok("Infrastructure topology retrieved", topologyService.getTopologyGraph()));
+        return ResponseEntity.ok(ApiResponse.ok("Infrastructure topology retrieved", topologyService.getTopologyGraph(SecurityUtils.getAuthenticatedAccountId())));
     }
 
     @GetMapping(value = "/diagram", produces = MediaType.TEXT_PLAIN_VALUE)
@@ -31,6 +32,6 @@ public class ArchitectureController {
     public ResponseEntity<String> getMermaidDiagram() {
         return ResponseEntity.ok()
                 .contentType(MediaType.TEXT_PLAIN)
-                .body(topologyService.generateMermaidDiagram());
+                .body(topologyService.generateMermaidDiagram(SecurityUtils.getAuthenticatedAccountId()));
     }
 }

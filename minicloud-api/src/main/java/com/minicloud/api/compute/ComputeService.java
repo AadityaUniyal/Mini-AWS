@@ -41,12 +41,27 @@ public class ComputeService {
 
     private static final DateTimeFormatter FMT = DateTimeFormatter.ISO_LOCAL_DATE_TIME;
 
+    /** Keeps an instance alive for an hour; Windows has no sleep command. */
+    public static final String DEFAULT_COMMAND =
+            System.getProperty("os.name", "").toLowerCase().contains("win") ? "ping -n 3601 127.0.0.1" : "sleep 3600";
+
     /**
      * Not @Transactional: the PENDING row is committed before the process starts, so a failed
      * launch leaves a FAILED instance behind. Inside one transaction the exception rolled the
      * row back, and the FAILED state the code saved was never seen.
      */
     public InstanceResponse launchInstance(UUID userId, String accountId, String name, String typeStr, UUID subnetId, UUID securityGroupId, String command) {
+        return launch(userId, accountId, name, typeStr, subnetId, securityGroupId, command, null);
+    }
+
+    /** Launches one instance of an Auto Scaling group, as the group's user and with its settings. */
+    public InstanceResponse launchIntoGroup(AutoScalingGroup group, String name) {
+        return launch(group.getUserId(), group.getAccountId(), name, group.getInstanceType().name(),
+                group.getSubnetId(), group.getSecurityGroupId(), group.getCommand(), group.getId());
+    }
+
+    private InstanceResponse launch(UUID userId, String accountId, String name, String typeStr, UUID subnetId,
+                                    UUID securityGroupId, String command, UUID autoScalingGroupId) {
         checkPermission(userId, "ec2:RunInstances", "arn:aws:ec2:*:*:instance/*");
         
         InstanceType type = InstanceType.T2_MICRO;
@@ -59,7 +74,7 @@ public class ComputeService {
         }
 
         if (command == null || command.isBlank()) {
-            command = "sleep 3600";
+            command = DEFAULT_COMMAND;
         }
 
         if (subnetId == null) {
@@ -97,6 +112,7 @@ public class ComputeService {
                 .publicIp(networkingAdvisor.assignPublicIp())
                 .subnetId(subnetId)
                 .securityGroupId(securityGroupId)
+                .autoScalingGroupId(autoScalingGroupId)
                 .command(command)
                 .cpuCores(1)
                 .ramMb(1024)

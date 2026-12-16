@@ -80,6 +80,9 @@ public class NetworkAclService {
     @Transactional
     public NetworkAcl addRule(UUID naclId, AddNaclRuleRequest request) {
         NetworkAcl acl = getAcl(naclId);
+        if (request.getCidrBlock() != null && !CidrMatcher.isValid(request.getCidrBlock())) {
+            throw new IllegalArgumentException("Invalid CIDR block: " + request.getCidrBlock());
+        }
 
         NetworkAclRule rule = NetworkAclRule.builder()
                 .ruleNumber(request.getRuleNumber())
@@ -112,7 +115,7 @@ public class NetworkAclService {
         if (optionalNacl.isEmpty()) return true;
 
         NaclEvaluationRequest req = NaclEvaluationRequest.builder()
-                .ip(sourceIp != null ? sourceIp : "0.0.0.0")
+                .ip(sourceIp)
                 .port(port)
                 .protocol(protocol != null ? protocol : "TCP")
                 .egress(false)

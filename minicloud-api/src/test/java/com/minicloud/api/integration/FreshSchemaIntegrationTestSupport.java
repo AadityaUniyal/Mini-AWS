@@ -10,6 +10,7 @@ import org.springframework.test.context.TestPropertySource;
 
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -114,5 +115,23 @@ abstract class FreshSchemaIntegrationTestSupport {
             }
         }
         return null;
+    }
+
+    /** Registers a new user, which gets an account of its own, and logs in as it. */
+    protected HttpHeaders registerAndLogIn(String name) throws Exception {
+        HttpHeaders json = new HttpHeaders();
+        json.setContentType(MediaType.APPLICATION_JSON);
+        assertEquals(HttpStatus.CREATED, call(HttpMethod.POST, "/api/v1/auth/register",
+                Map.of("username", name, "password", "other-password-1", "email", name + "@example.test"), json).getStatusCode());
+        String token = ok(call(HttpMethod.POST, "/api/v1/auth/login",
+                Map.of("username", name, "password", "other-password-1"), json)).path("data").path("token").asText();
+        HttpHeaders headers = new HttpHeaders();
+        headers.setBearerAuth(token);
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        return headers;
+    }
+
+    protected static String suffix() {
+        return UUID.randomUUID().toString().substring(0, 8);
     }
 }

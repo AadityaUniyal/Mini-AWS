@@ -48,6 +48,9 @@ import static org.junit.jupiter.api.Assertions.*;
     "java.awt.headless=true",
     "minicloud.system-tray.enabled=false",
     "minicloud.h2.tcp.enabled=false",
+    // The rows these tests seed as RUNNING have no process behind them; keep the health check
+    // from (correctly) marking them FAILED in the middle of a test.
+    "minicloud.compute.health-check.enabled=false",
     "spring.datasource.url=jdbc:h2:mem:billing_testdb;DB_CLOSE_DELAY=-1",
     "spring.datasource.username=sa",
     "spring.datasource.password=",

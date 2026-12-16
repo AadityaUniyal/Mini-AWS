@@ -25,6 +25,7 @@ public class RealTimeDbService {
 
     private final JdbcTemplate jdbcTemplate;
     private final MetricsService metricsService;
+    private final RequestCounter requestCounter;
 
     /**
      * Record system metrics every minute for real-time monitoring
@@ -34,6 +35,7 @@ public class RealTimeDbService {
     public void recordSystemMetrics() {
         try {
             var metrics = metricsService.getSystemMetrics();
+            long[] traffic = requestCounter.drain();
             
             String sql = """
                 INSERT INTO system_metrics (
@@ -46,16 +48,16 @@ public class RealTimeDbService {
             jdbcTemplate.update(sql,
                 UUID.randomUUID().toString(),
                 metrics.getCpuLoad(),
-                metrics.getUsedHeapMb(),
-                metrics.getUsedHeapMb() * 2,
+                metrics.getUsedHeapMb(),          // host RAM in use
+                metrics.getTotalRamMb(),
                 metrics.getDiskUsedGb(),
-                metrics.getDiskUsedGb() * 2,
+                metrics.getTotalDiskGb(),
                 metrics.getActiveThreads(),
-                metrics.getUsedHeapMb(),
-                metrics.getUsedHeapMb() * 2,
-                metrics.getUptimeSeconds(),
-                0,
-                0,
+                metrics.getJvmHeapUsedMb(),
+                metrics.getJvmHeapMaxMb(),
+                metrics.getProcessUptimeSeconds(),
+                traffic[0],
+                traffic[1],
                 LocalDateTime.now()
             );
             
@@ -330,14 +332,15 @@ public class RealTimeDbService {
     /**
      * Get live user activity
      */
-    public List<Map<String, Object>> getLiveUserActivity() {
+    public List<Map<String, Object>> getLiveUserActivity(String accountId) {
         try {
             return jdbcTemplate.queryForList("""
-                SELECT u.username, u.email, u.last_login, s.session_type, s.last_activity, s.is_active
+                SELECT u.username, u.last_login, s.session_type, s.last_activity, s.is_active
                 FROM iam_users u
                 LEFT JOIN user_sessions s ON u.id = s.user_id AND s.is_active = TRUE
+                WHERE u.account_id = ?
                 ORDER BY s.last_activity DESC
-                """);
+                """, accountId);
         } catch (Exception e) {
             log.error("Failed to get live user activity", e);
             return List.of();

@@ -1,5 +1,6 @@
 package com.minicloud.api.monitoring;
 
+import com.minicloud.api.auth.AccountGuard;
 import com.minicloud.api.auth.SecurityUtils;
 import com.minicloud.api.auth.UserPrincipal;
 import com.minicloud.api.domain.Task;
@@ -23,22 +24,19 @@ import java.util.UUID;
 public class TaskController {
 
     private final TaskService taskService;
+    private final AccountGuard accountGuard;
 
     @GetMapping
     @Operation(summary = "Get background tasks for the authenticated account")
     public ResponseEntity<ApiResponse<List<Task>>> getAllTasks() {
-        try {
-            UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
-            if (principal.getAccountId() != null) { // every account, root included, sees only its own
-                return ResponseEntity.ok(ApiResponse.ok(taskService.getTasksByAccountId(principal.getAccountId())));
-            }
-        } catch (Exception ignored) {}
-        return ResponseEntity.ok(ApiResponse.ok(taskService.getAllTasks()));
+        UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
+        return ResponseEntity.ok(ApiResponse.ok(taskService.getTasksByAccountId(principal.getAccountId())));
     }
 
     @GetMapping("/user/{userId}")
     @Operation(summary = "Get background tasks for a user")
     public ResponseEntity<ApiResponse<List<Task>>> getTasksByUserId(@PathVariable UUID userId) {
+        accountGuard.requireUserInCallerAccount(userId);
         return ResponseEntity.ok(ApiResponse.ok(taskService.getTasksByUserId(userId)));
     }
 
@@ -52,6 +50,7 @@ public class TaskController {
     @PostMapping("/{taskId}/cancel")
     @Operation(summary = "Cancel a running background task")
     public ResponseEntity<ApiResponse<String>> cancelTask(@PathVariable UUID taskId) {
+        SecurityUtils.validateAccountOwnership(taskService.getTask(taskId).getAccountId());
         taskService.cancelTask(taskId);
         return ResponseEntity.ok(ApiResponse.ok("Task cancellation requested", taskId.toString()));
     }

@@ -96,12 +96,7 @@ public class AuditService {
     }
 
     public List<AuditLog> getRecentLogs() {
-        try {
-            UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
-            if (principal.getAccountId() != null) { // every account, root included, sees only its own
-                return auditLogRepository.findByAccountIdOrderByTimestampDesc(principal.getAccountId());
-            }
-        } catch (Exception ignored) {}
-        return auditLogRepository.findTop100ByOrderByTimestampDesc();
+        UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
+        return auditLogRepository.findByAccountIdOrderByTimestampDesc(principal.getAccountId());
     }
 }

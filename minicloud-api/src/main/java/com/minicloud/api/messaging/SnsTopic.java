@@ -14,6 +14,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 @NoArgsConstructor
 @AllArgsConstructor
 public class SnsTopic {
+    private String accountId;
     private String name;
     private String arn;
 

@@ -33,4 +33,10 @@ public class QueueMessage {
 
     private String messageGroupId;
     private String deduplicationId;
+
+    /** Order of acceptance within the queue; FIFO delivery follows it. */
+    private long sequenceNumber;
+
+    /** True when a FIFO queue dropped this send as a duplicate; the id is the original message's. */
+    private boolean duplicate;
 }

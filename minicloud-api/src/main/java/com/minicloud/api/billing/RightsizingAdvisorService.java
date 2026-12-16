@@ -1,12 +1,14 @@
 package com.minicloud.api.billing;
 
+import com.minicloud.api.compute.event.InstanceCpuSampledEvent;
+import com.minicloud.api.compute.event.InstanceLifecycleEvent;
 import com.minicloud.api.domain.Instance;
 import com.minicloud.api.domain.InstanceRepository;
 import com.minicloud.api.domain.InstanceState;
 import com.minicloud.api.domain.InstanceType;
-import com.minicloud.api.monitoring.MetricsService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
@@ -31,7 +33,6 @@ public class RightsizingAdvisorService {
     public static final int MAX_SAMPLES = 60;
 
     private final InstanceRepository instanceRepository;
-    private final MetricsService metricsService;
 
     // In-memory telemetry buffer for per-instance rolling CPU metrics
     private final ConcurrentHashMap<UUID, LinkedList<Double>> instanceCpuSamples = new ConcurrentHashMap<>();
@@ -89,48 +90,36 @@ public class RightsizingAdvisorService {
         return null;
     }
 
+    /** Keeps the health monitor's CPU measurements of each running instance. */
+    @EventListener
+    public void onCpuSampled(InstanceCpuSampledEvent event) {
+        recordInstanceCpuMetric(event.instanceId(), event.cpuPercent());
+    }
+
+    /** Forgets the history of an instance that stopped, failed or was terminated. */
+    @EventListener
+    public void onInstanceStopped(InstanceLifecycleEvent event) {
+        if (event.getInstance() != null && event.getInstance().getState() != InstanceState.RUNNING) {
+            clearCpuMetrics(event.getInstance().getId());
+        }
+    }
+
     /**
-     * Calculate the rolling average CPU utilization for a given instance.
+     * The rolling average of the instance's own measured CPU use (the last {@value #MAX_SAMPLES}
+     * health-check samples), or empty when it has not been measured yet. An unmeasured instance
+     * gets no recommendation: no data is not the same as idle.
      */
-    public double getAverageCpuUtilization(Instance instance) {
+    public OptionalDouble getAverageCpuUtilization(Instance instance) {
         if (instance == null || instance.getId() == null) {
-            return 0.0;
+            return OptionalDouble.empty();
         }
-
-        // 1. Check if per-instance metric samples exist
         LinkedList<Double> samples = instanceCpuSamples.get(instance.getId());
-        if (samples != null) {
-            synchronized (samples) {
-                if (!samples.isEmpty()) {
-                    double sum = 0.0;
-                    for (Double val : samples) {
-                        sum += val;
-                    }
-                    return sum / samples.size();
-                }
-            }
+        if (samples == null) {
+            return OptionalDouble.empty();
         }
-
-        // 2. Fallback to system-wide CPU history from MetricsService
-        if (metricsService != null) {
-            List<Double> systemHistory = metricsService.getCpuHistory();
-            if (systemHistory != null && !systemHistory.isEmpty()) {
-                double sum = 0.0;
-                for (Double val : systemHistory) {
-                    sum += val;
-                }
-                return sum / systemHistory.size();
-            }
-
-            // 3. Fallback to point-in-time system CPU load
-            try {
-                return metricsService.getSystemMetrics().getCpuLoad();
-            } catch (Exception e) {
-                log.debug("Could not obtain system metrics CPU load: {}", e.getMessage());
-            }
+        synchronized (samples) {
+            return samples.stream().mapToDouble(Double::doubleValue).average();
         }
-
-        return 0.0;
     }
 
     /**
@@ -149,8 +138,11 @@ public class RightsizingAdvisorService {
             return Optional.empty();
         }
 
-        double rawAvgCpu = getAverageCpuUtilization(instance);
-        double avgCpu = round(rawAvgCpu, 1);
+        OptionalDouble measured = getAverageCpuUtilization(instance);
+        if (measured.isEmpty()) {
+            return Optional.empty();
+        }
+        double avgCpu = round(measured.getAsDouble(), 1);
 
         // Only recommend downgrade if rolling average CPU utilization is strictly below 10.0%
         if (avgCpu >= CPU_THRESHOLD_PERCENT) {

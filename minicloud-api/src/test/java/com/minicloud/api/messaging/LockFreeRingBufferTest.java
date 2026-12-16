@@ -129,27 +129,27 @@ public class LockFreeRingBufferTest {
         SqsService sqsService = new SqsService();
         String queueName = "ring-fast-queue";
 
-        SqsQueue queue = sqsService.createQueue(queueName, false, null, 3, true);
+        SqsQueue queue = sqsService.createQueue("111111111111", queueName, false, null, 3, true);
         assertTrue(queue.isUseRingBuffer());
 
         // Send messages
-        QueueMessage m1 = sqsService.sendMessage(queueName, "Payload 1", null, null);
-        QueueMessage m2 = sqsService.sendMessage(queueName, "Payload 2", null, null);
+        QueueMessage m1 = sqsService.sendMessage("111111111111", queueName, "Payload 1", null, null);
+        QueueMessage m2 = sqsService.sendMessage("111111111111", queueName, "Payload 2", null, null);
         assertNotNull(m1.getId());
         assertNotNull(m2.getId());
 
         // Receive messages
-        List<QueueMessage> received = sqsService.receiveMessages(queueName, 10, 30);
+        List<QueueMessage> received = sqsService.receiveMessages("111111111111", queueName, 10, 30);
         assertEquals(2, received.size());
         assertEquals("Payload 1", received.get(0).getBody());
         assertEquals("Payload 2", received.get(1).getBody());
 
         // Delete message
-        boolean deleted = sqsService.deleteMessage(queueName, received.get(0).getReceiptHandle());
+        boolean deleted = sqsService.deleteMessage("111111111111", queueName, received.get(0).getReceiptHandle());
         assertTrue(deleted);
 
         // Purge
-        sqsService.purgeQueue(queueName);
-        assertTrue(sqsService.receiveMessages(queueName, 10, 30).isEmpty());
+        sqsService.purgeQueue("111111111111", queueName);
+        assertTrue(sqsService.receiveMessages("111111111111", queueName, 10, 30).isEmpty());
     }
 }

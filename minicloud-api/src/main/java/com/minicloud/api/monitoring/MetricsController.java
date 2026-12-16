@@ -68,12 +68,6 @@ public class MetricsController {
         return ResponseEntity.ok(ApiResponse.ok(metricsService.getRamHistory()));
     }
 
-    @GetMapping("/logs")
-    @Operation(summary = "Get recent logs")
-    public ResponseEntity<ApiResponse<List<String>>> getLogs(@RequestParam(defaultValue = "50") int lines) {
-        return ResponseEntity.ok(ApiResponse.ok(metricsService.getRecentLogs(lines)));
-    }
-
 
 
     @PostMapping("/events")

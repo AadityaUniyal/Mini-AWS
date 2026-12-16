@@ -1,5 +1,6 @@
 package com.minicloud.api.aws;
 
+import com.minicloud.api.iam.IamAuthorizer;
 import com.minicloud.api.audit.AuditService;
 import com.minicloud.api.auth.SecurityUtils;
 import com.minicloud.api.auth.UserPrincipal;
@@ -52,6 +53,8 @@ import java.util.UUID;
 @Tag(name = "AWS S3 Wire Protocol", description = "Standard AWS S3 REST API & XML compatible endpoints for AWS CLI / SDKs")
 public class AwsS3WireController {
 
+    private final IamAuthorizer iam;
+
     private final BucketRepository bucketRepository;
     private final ObjectRepository objectRepository;
     private final StorageService storageService;
@@ -96,6 +99,15 @@ public class AwsS3WireController {
         return bucket;
     }
 
+    /** IAM check that answers like S3 does, with an XML AccessDenied error. */
+    private void authorize(String action, String resource) {
+        try {
+            iam.require(action, resource);
+        } catch (org.springframework.security.access.AccessDeniedException e) {
+            throw new S3Error(HttpStatus.FORBIDDEN, "AccessDenied", e.getMessage());
+        }
+    }
+
     /** Timestamps are stored as server-local LocalDateTime values; S3 clients expect UTC. */
     private static Instant toInstant(LocalDateTime time) {
         return time != null ? time.atZone(ZoneId.systemDefault()).toInstant() : Instant.now();
@@ -107,6 +119,7 @@ public class AwsS3WireController {
     @GetMapping(produces = MediaType.APPLICATION_XML_VALUE)
     @Operation(summary = "AWS S3 ListAllMyBuckets wire protocol")
     public ResponseEntity<String> listAllMyBuckets() {
+        authorize("s3:ListAllMyBuckets", "*");
         UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
         String accountId = principal.getAccountId() != null ? principal.getAccountId() : "123456789012";
         String username = principal.getUsername() != null ? principal.getUsername() : "admin";
@@ -146,6 +159,7 @@ public class AwsS3WireController {
     @PutMapping("/{bucketName}")
     @Operation(summary = "AWS S3 CreateBucket wire protocol")
     public ResponseEntity<Void> createBucket(@PathVariable String bucketName) {
+        authorize("s3:CreateBucket", IamAuthorizer.s3Bucket(bucketName));
         UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
         String accountId = principal.getAccountId() != null ? principal.getAccountId() : "123456789012";
         UUID userId = principal.getUserId() != null ? principal.getUserId() : UUID.fromString("00000000-0000-0000-0000-000000000001");
@@ -183,6 +197,7 @@ public class AwsS3WireController {
     @RequestMapping(value = "/{bucketName}", method = RequestMethod.HEAD)
     @Operation(summary = "AWS S3 HeadBucket wire protocol")
     public ResponseEntity<Void> headBucket(@PathVariable String bucketName) {
+        authorize("s3:ListBucket", IamAuthorizer.s3Bucket(bucketName));
         if (findOwnedBucket(bucketName).isPresent()) {
             return ResponseEntity.ok().build();
         }
@@ -196,12 +211,18 @@ public class AwsS3WireController {
     @Transactional
     @Operation(summary = "AWS S3 DeleteBucket wire protocol")
     public ResponseEntity<Void> deleteBucket(@PathVariable String bucketName) {
-        Bucket bucket = findOwnedBucket(bucketName).orElse(null);
-        if (bucket != null) {
-            bucketRepository.delete(bucket);
-            storageService.deleteBucketDirectory(bucket.getAccountId() != null ? bucket.getAccountId() : "default", bucketName);
-            auditService.recordSuccess(SecurityUtils.getAuthenticatedUsername(), "S3", "DeleteBucket", bucketName);
+        authorize("s3:DeleteBucket", IamAuthorizer.s3Bucket(bucketName));
+        Bucket bucket = findOwnedBucket(bucketName)
+                .orElseThrow(() -> new S3Error(HttpStatus.NOT_FOUND, "NoSuchBucket", "The specified bucket does not exist"));
+        if (objectRepository.countByBucketId(bucket.getId()) > 0) {
+            throw new S3Error(HttpStatus.CONFLICT, "BucketNotEmpty", "The bucket you tried to delete is not empty");
         }
+        bucketRepository.delete(bucket);
+        storageService.deleteBucketDirectory(bucket.getAccountId() != null ? bucket.getAccountId() : "default", bucketName);
+        if (bucket.getUserId() != null) {
+            storageService.deleteBucketDirectory(bucket.getUserId(), bucketName);
+        }
+        auditService.recordSuccess(SecurityUtils.getAuthenticatedUsername(), "S3", "DeleteBucket", bucketName);
         return ResponseEntity.noContent().build();
     }
 
@@ -213,7 +234,12 @@ public class AwsS3WireController {
     public ResponseEntity<String> listObjects(
             @PathVariable String bucketName,
             @RequestParam(required = false, defaultValue = "") String prefix,
-            @RequestParam(name = "max-keys", required = false, defaultValue = "1000") int maxKeys) {
+            @RequestParam(name = "max-keys", required = false, defaultValue = "1000") int maxKeys,
+            @RequestParam(name = "list-type", required = false) String listType,
+            @RequestParam(required = false) String marker,
+            @RequestParam(name = "start-after", required = false) String startAfter,
+            @RequestParam(name = "continuation-token", required = false) String continuationToken) {
+        authorize("s3:ListBucket", IamAuthorizer.s3Bucket(bucketName));
 
         Bucket bucket = findOwnedBucket(bucketName).orElse(null);
 
@@ -226,13 +252,19 @@ public class AwsS3WireController {
                     .body(errorXml);
         }
 
-        List<StorageObject> objects = objectRepository.findAllByBucketId(bucket.getId());
-        if (!prefix.isEmpty()) {
-            objects = objects.stream().filter(o -> o.getObjectKey().startsWith(prefix)).toList();
-        }
-        if (objects.size() > maxKeys) {
-            objects = objects.subList(0, maxKeys);
-        }
+        boolean v2 = "2".equals(listType);
+        String after = v2 ? (continuationToken != null ? decodeToken(continuationToken) : startAfter) : marker;
+        int limit = Math.max(0, Math.min(maxKeys, 1000));
+
+        // S3 lists keys in UTF-8 binary order and pages with a marker (v1) or continuation token (v2).
+        List<StorageObject> matching = objectRepository.findAllByBucketId(bucket.getId()).stream()
+                .filter(o -> o.getObjectKey().startsWith(prefix))
+                .filter(o -> after == null || compareKeys(o.getObjectKey(), after) > 0)
+                .sorted((a, b) -> compareKeys(a.getObjectKey(), b.getObjectKey()))
+                .toList();
+        boolean truncated = matching.size() > limit;
+        List<StorageObject> objects = truncated ? matching.subList(0, limit) : matching;
+        String lastKey = objects.isEmpty() ? null : objects.get(objects.size() - 1).getObjectKey();
 
         StringBuilder xml = new StringBuilder();
         xml.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -241,7 +273,23 @@ public class AwsS3WireController {
         xml.append("  <Prefix>").append(escapeXml(prefix)).append("</Prefix>\n");
         xml.append("  <KeyCount>").append(objects.size()).append("</KeyCount>\n");
         xml.append("  <MaxKeys>").append(maxKeys).append("</MaxKeys>\n");
-        xml.append("  <IsTruncated>false</IsTruncated>\n");
+        xml.append("  <IsTruncated>").append(truncated).append("</IsTruncated>\n");
+        if (v2 && continuationToken != null) {
+            xml.append("  <ContinuationToken>").append(escapeXml(continuationToken)).append("</ContinuationToken>\n");
+        }
+        if (v2 && startAfter != null) {
+            xml.append("  <StartAfter>").append(escapeXml(startAfter)).append("</StartAfter>\n");
+        }
+        if (!v2 && marker != null) {
+            xml.append("  <Marker>").append(escapeXml(marker)).append("</Marker>\n");
+        }
+        if (truncated && lastKey != null) {
+            if (v2) {
+                xml.append("  <NextContinuationToken>").append(encodeToken(lastKey)).append("</NextContinuationToken>\n");
+            } else {
+                xml.append("  <NextMarker>").append(escapeXml(lastKey)).append("</NextMarker>\n");
+            }
+        }
 
         for (StorageObject obj : objects) {
             String isoDate = ISO_FORMATTER.format(toInstant(obj.getLastModified()));
@@ -275,25 +323,16 @@ public class AwsS3WireController {
             @PathVariable String bucketName,
             @PathVariable String objectKey,
             HttpServletRequest request) {
+        authorize("s3:PutObject", IamAuthorizer.s3Object(bucketName, objectKey));
 
         final String normalizedKey = objectKey.startsWith("/") ? objectKey.substring(1) : objectKey;
         UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
         String accountId = principal.getAccountId() != null ? principal.getAccountId() : "123456789012";
         UUID userId = principal.getUserId() != null ? principal.getUserId() : UUID.fromString("00000000-0000-0000-0000-000000000001");
 
+        // Like S3, PutObject never creates the bucket: it has to exist (CreateBucket) first.
         Bucket bucket = findOwnedBucket(bucketName)
-                .orElseGet(() -> {
-                    try {
-                        storageService.createBucketDirectory(accountId, bucketName);
-                    } catch (Exception ignored) {}
-                    Bucket b = Bucket.builder()
-                            .name(bucketName)
-                            .userId(userId)
-                            .accountId(accountId)
-                            .createdAt(LocalDateTime.now())
-                            .build();
-                    return bucketRepository.save(b);
-                });
+                .orElseThrow(() -> new S3Error(HttpStatus.NOT_FOUND, "NoSuchBucket", "The specified bucket does not exist"));
 
         byte[] payloadBytes;
         try {
@@ -329,11 +368,8 @@ public class AwsS3WireController {
         obj.setLastModified(LocalDateTime.now());
         objectRepository.save(obj);
 
-        // Update bucket metadata
-        bucket.setTotalSizeBytes(bucket.getTotalSizeBytes() + payloadBytes.length);
-        bucket.setObjectCount(bucket.getObjectCount() + 1);
-        bucket.setLastAccessed(LocalDateTime.now());
-        bucketRepository.save(bucket);
+        // Recount rather than add: overwriting a key replaces an object, it does not add one.
+        refreshUsage(bucket);
 
         auditService.recordSuccess(principal.getUsername(), "S3", "PutObject", bucketName + "/" + normalizedKey);
 
@@ -359,6 +395,7 @@ public class AwsS3WireController {
             @PathVariable String bucketName,
             @PathVariable String objectKey,
             @RequestHeader(value = "Range", required = false) String rangeHeader) {
+        authorize("s3:GetObject", IamAuthorizer.s3Object(bucketName, objectKey));
 
         final String normalizedKey = objectKey.startsWith("/") ? objectKey.substring(1) : objectKey;
         Bucket bucket = findOwnedBucket(bucketName).orElse(null);
@@ -425,6 +462,7 @@ public class AwsS3WireController {
     public ResponseEntity<Void> headObject(
             @PathVariable String bucketName,
             @PathVariable String objectKey) {
+        authorize("s3:GetObject", IamAuthorizer.s3Object(bucketName, objectKey));
 
         final String normalizedKey = objectKey.startsWith("/") ? objectKey.substring(1) : objectKey;
         Bucket bucket = findOwnedBucket(bucketName).orElse(null);
@@ -451,6 +489,7 @@ public class AwsS3WireController {
     public ResponseEntity<Void> deleteObject(
             @PathVariable String bucketName,
             @PathVariable String objectKey) {
+        authorize("s3:DeleteObject", IamAuthorizer.s3Object(bucketName, objectKey));
 
         final String normalizedKey = objectKey.startsWith("/") ? objectKey.substring(1) : objectKey;
         Bucket bucket = findOwnedBucket(bucketName).orElse(null);
@@ -459,14 +498,39 @@ public class AwsS3WireController {
             if (obj != null) {
                 storageService.deleteObject(obj.getLocalPath());
                 objectRepository.delete(obj);
-                bucket.setTotalSizeBytes(Math.max(0L, bucket.getTotalSizeBytes() - obj.getSizeBytes()));
-                bucket.setObjectCount(Math.max(0L, bucket.getObjectCount() - 1));
-                bucketRepository.save(bucket);
+                refreshUsage(bucket);
                 eventPublisher.publishEvent(new S3ObjectDeletedEvent(this, bucketName, normalizedKey, bucket.getUserId(), bucket.getAccountId()));
                 auditService.recordSuccess(SecurityUtils.getAuthenticatedUsername(), "S3", "DeleteObject", bucketName + "/" + normalizedKey);
             }
         }
         return ResponseEntity.noContent().build();
+    }
+
+    private void refreshUsage(Bucket bucket) {
+        objectRepository.flush();
+        bucket.setObjectCount(objectRepository.countByBucketId(bucket.getId()));
+        bucket.setTotalSizeBytes(objectRepository.sumSizeByBucketId(bucket.getId()));
+        bucket.setLastAccessed(LocalDateTime.now());
+        bucketRepository.save(bucket);
+    }
+
+    /** Orders keys the way S3 does: by their UTF-8 bytes, unsigned. */
+    static int compareKeys(String a, String b) {
+        return java.util.Arrays.compareUnsigned(a.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                b.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private static String encodeToken(String key) {
+        return java.util.Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(key.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private static String decodeToken(String token) {
+        try {
+            return new String(java.util.Base64.getUrlDecoder().decode(token), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            throw new S3Error(HttpStatus.BAD_REQUEST, "InvalidArgument", "The continuation token provided is incorrect");
+        }
     }
 
     private String escapeXml(String text) {

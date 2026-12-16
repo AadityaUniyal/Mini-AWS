@@ -4,6 +4,7 @@ import com.minicloud.api.domain.LogEvent;
 import com.minicloud.api.domain.LogEventRepository;
 import com.minicloud.api.domain.LogStream;
 import com.minicloud.api.domain.LogStreamRepository;
+import com.minicloud.api.exception.ResourceNotFoundException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -23,7 +24,7 @@ public class LogService {
 
     @Transactional
     public LogStream createOrGetStream(String accountId, String logGroupName, String logStreamName) {
-        return logStreamRepository.findByLogGroupNameAndLogStreamName(logGroupName, logStreamName)
+        return logStreamRepository.findByAccountIdAndLogGroupNameAndLogStreamName(accountId, logGroupName, logStreamName)
                 .orElseGet(() -> {
                     LogStream stream = LogStream.builder()
                             .accountId(accountId)
@@ -44,6 +45,12 @@ public class LogService {
                 .ingestionTime(LocalDateTime.now())
                 .build();
         logEventRepository.save(event);
+    }
+
+    @Transactional(readOnly = true)
+    public LogStream getStream(UUID logStreamId) {
+        return logStreamRepository.findById(logStreamId)
+                .orElseThrow(() -> new ResourceNotFoundException("Log stream not found: " + logStreamId));
     }
 
     @Transactional(readOnly = true)

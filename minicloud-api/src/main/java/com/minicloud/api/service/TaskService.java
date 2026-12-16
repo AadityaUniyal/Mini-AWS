@@ -2,6 +2,7 @@ package com.minicloud.api.service;
 
 import com.minicloud.api.domain.Task;
 import com.minicloud.api.domain.TaskRepository;
+import com.minicloud.api.exception.ResourceNotFoundException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.ApplicationEventPublisher;
@@ -10,6 +11,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Future;
@@ -25,9 +27,12 @@ public class TaskService {
     // Tracks active futures for task cancellation support
     private final ConcurrentHashMap<UUID, Future<?>> activeFutures = new ConcurrentHashMap<>();
 
+    private static final Set<String> FINAL_STATES = Set.of("COMPLETED", "FAILED", "CANCELLED");
+
     @Transactional(readOnly = true)
-    public List<Task> getAllTasks() {
-        return taskRepository.findAll();
+    public Task getTask(UUID taskId) {
+        return taskRepository.findById(taskId)
+                .orElseThrow(() -> new ResourceNotFoundException("Task not found: " + taskId));
     }
 
     @Transactional(readOnly = true)
@@ -61,6 +66,11 @@ public class TaskService {
     @Transactional
     public void updateProgress(UUID taskId, int progress, String status, String errorDetails) {
         taskRepository.findById(taskId).ifPresent(task -> {
+            // A finished task stays finished: a worker that ignores interruption must not
+            // turn a CANCELLED task back into RUNNING or COMPLETED.
+            if (task.getStatus() != null && FINAL_STATES.contains(task.getStatus())) {
+                return;
+            }
             task.setProgress(progress);
             if (status != null) {
                 task.setStatus(status);
@@ -68,7 +78,7 @@ public class TaskService {
             if (errorDetails != null) {
                 task.setErrorDetails(errorDetails);
             }
-            if ("COMPLETED".equals(status) || "FAILED".equals(status) || "CANCELLED".equals(status)) {
+            if (status != null && FINAL_STATES.contains(status)) {
                 task.setEndTime(LocalDateTime.now());
                 activeFutures.remove(taskId);
             }

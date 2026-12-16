@@ -26,6 +26,11 @@ public class MetricsResponse {
     private double diskUsedGb;
     private int activeThreads;
     private double uptimeSeconds;
+    private double totalRamMb;
+    private double totalDiskGb;
+    private double jvmHeapUsedMb;
+    private double jvmHeapMaxMb;
+    private double processUptimeSeconds;
 
     // ── Rolling history (last 60 samples @ 5s interval = 5 min) ─
     private List<Double> cpuHistory;

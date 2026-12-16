@@ -1,5 +1,6 @@
 package com.minicloud.api.rds;
 
+import com.minicloud.api.iam.IamAuthorizer;
 import com.minicloud.api.auth.SecurityUtils;
 import com.minicloud.api.auth.UserPrincipal;
 import com.minicloud.api.domain.Task;
@@ -31,6 +32,8 @@ import java.util.concurrent.Executors;
 @SecurityRequirement(name = "BearerAuth")
 public class RdsController {
 
+    private final IamAuthorizer iam;
+
     private final RdsService rdsService;
     private final TaskService taskService;
     private final ExecutorService asyncRdsExecutor = Executors.newFixedThreadPool(4);
@@ -38,6 +41,7 @@ public class RdsController {
     @GetMapping({"", "/instances"})
     @Operation(summary = "List all RDS database instances for current account")
     public ResponseEntity<ApiResponse<List<RdsResponse>>> listAll() {
+        iam.require("rds:DescribeDBInstances", "*");
         String accountId = SecurityUtils.getAuthenticatedAccountId();
         return ResponseEntity.ok(ApiResponse.ok(rdsService.listInstancesForAccount(accountId)));
     }
@@ -45,6 +49,7 @@ public class RdsController {
     @GetMapping({"/user/{userId}", "/instances/user/{userId}"})
     @Operation(summary = "List the RDS instances a user of your account created")
     public ResponseEntity<ApiResponse<List<RdsResponse>>> list(@PathVariable UUID userId) {
+        iam.require("rds:DescribeDBInstances", "*");
         String accountId = SecurityUtils.getAuthenticatedAccountId();
         return ResponseEntity.ok(ApiResponse.ok(rdsService.listInstancesForUser(accountId, userId)));
     }
@@ -54,6 +59,7 @@ public class RdsController {
     public ResponseEntity<ApiResponse<Task>> launch(
             @RequestParam(required = false) UUID userId,
             @Valid @RequestBody RdsRequest request) {
+        iam.require("rds:CreateDBInstance", IamAuthorizer.rdsInstance(SecurityUtils.getAuthenticatedAccountId(), request.getName()));
 
         UserPrincipal principal = SecurityUtils.getAuthenticatedPrincipal();
         UUID effectiveUserId = principal.getUserId() != null ? principal.getUserId() : userId;
@@ -92,18 +98,21 @@ public class RdsController {
     @PostMapping("/{id}/stop")
     @Operation(summary = "Stop a running RDS database instance")
     public ResponseEntity<ApiResponse<RdsResponse>> stop(@PathVariable UUID id) {
+        iam.require("rds:StopDBInstance", IamAuthorizer.rdsInstance(SecurityUtils.getAuthenticatedAccountId(), id.toString()));
         return ResponseEntity.ok(ApiResponse.ok("Stopped", rdsService.stopInstance(id)));
     }
 
     @PostMapping("/{id}/start")
     @Operation(summary = "Start a stopped RDS database instance")
     public ResponseEntity<ApiResponse<RdsResponse>> start(@PathVariable UUID id) {
+        iam.require("rds:StartDBInstance", IamAuthorizer.rdsInstance(SecurityUtils.getAuthenticatedAccountId(), id.toString()));
         return ResponseEntity.ok(ApiResponse.ok("Started", rdsService.startInstance(id)));
     }
 
     @DeleteMapping("/{id}")
     @Operation(summary = "Terminate an RDS database instance")
     public ResponseEntity<ApiResponse<String>> terminate(@PathVariable UUID id) {
+        iam.require("rds:DeleteDBInstance", IamAuthorizer.rdsInstance(SecurityUtils.getAuthenticatedAccountId(), id.toString()));
         rdsService.terminateInstance(id);
         return ResponseEntity.ok(ApiResponse.ok("Terminated", id.toString()));
     }

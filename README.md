@@ -34,17 +34,19 @@ AWS and is not meant to run in production.
 
 | Area | What MiniCloud actually does | REST base path |
 |---|---|---|
-| **IAM** | Accounts, root and IAM users, JSON policies with explicit-deny precedence, access keys | `/api/v1/iam`, `/api/v1/auth` |
-| **EC2** | Instances move through a state machine (`PENDING → RUNNING → STOPPING → STOPPED → TERMINATED`). Each runs as a Docker `alpine` container when Docker is available, otherwise as a local process. You can run commands inside it. | `/api/v1/compute/instances` |
+| **IAM** | Accounts, root and IAM users, access keys. JSON policies are enforced on every S3, EC2, Lambda, RDS, SQS/SNS and Auto Scaling call: explicit deny wins, `*`/`?` wildcards, `NotAction`/`NotResource`, policy variables, and `IpAddress`, `String*`, `Date*`, `Numeric*`, `Bool` conditions (with `IfExists`) checked against the real request | `/api/v1/iam`, `/api/v1/auth` |
+| **EC2** | Instances move through a state machine (`PENDING → RUNNING → STOPPING → STOPPED → TERMINATED`). Each runs as a Docker `alpine` container when Docker is available, otherwise as a local process. A health monitor marks an instance `FAILED` when its process dies and samples its CPU use. You can run commands inside it. | `/api/v1/compute/instances` |
 | **S3** | Buckets and objects stored on disk with metadata in the database, byte-range downloads (HTTP 206), static website hosting | `/api/v1/storage`, `/api/v1/site` |
-| **S3 wire API** | A path-style subset of the real S3 XML API, authenticated with AWS Signature Version 4 | `/s3` |
+| **S3 wire API** | A path-style subset of the real S3 XML API, authenticated with AWS Signature Version 4: `BucketNotEmpty`, `NoSuchBucket`, and sorted, paged listings (`ListObjects` markers and `ListObjectsV2` continuation tokens) | `/s3` |
 | **Lambda** | Functions in Python, Node.js, Java or Bash run as local processes (or in a container with the `DOCKER` runtime); any other runtime is rejected with `400`; can be triggered by S3 uploads | `/api/v1/lambda` |
 | **RDS** | Each "database instance" is a real H2 database server on its own local TCP port; only its master user can log in | `/api/v1/rds` |
-| **VPC / networking** | VPCs, subnets with CIDR allocation, security groups, network ACLs, Route 53 style DNS records | `/api/v1/vpc`, `/api/v1/networking/nacls`, `/api/v1/route53` |
-| **SQS / SNS** | In-memory standard and FIFO queues, visibility timeouts, dead-letter queues, topic fan-out | `/api/v1/messaging` |
-| **CloudWatch** | Host metrics (via OSHI), alarms, audit log, live task and metric feeds over WebSocket | `/api/v1/monitoring`, `/ws-events/**` |
-| **Billing** | Cost estimates per instance type, usage summaries, rightsizing advice, CSV/JSON cost export | `/api/v1/billing` |
-| **Chaos** | Kill a random instance and watch auto scaling replace it | `/api/v1/chaos`, `/api/v1/scaling` |
+| **VPC / networking** | VPCs, subnets with CIDR allocation, security groups and network ACLs that the reverse proxy enforces against the real client address (IPv4 and IPv6) | `/api/v1/vpc`, `/api/v1/networking/nacls`, `/routes`, `/proxy` |
+| **Route 53** | Hosted zones with validated A, AAAA, CNAME, TXT and MX records; a resolver that follows CNAME chains and wildcards and answers `NXDOMAIN`/`NODATA`; proxy targets in your zones resolve through it | `/api/v1/route53` |
+| **SQS / SNS** | Per-account standard and FIFO queues (ordered message groups, 5-minute deduplication), visibility timeouts, dead-letter queues; topics that fan out to queues, Lambda functions and HTTP endpoints | `/api/v1/messaging` |
+| **CloudWatch** | Host metrics (via OSHI) and request counts, alarms, log groups and streams, audit log, live task and metric feeds over WebSocket | `/api/v1/monitoring`, `/ws-events/**` |
+| **Auto Scaling** | Groups with min/desired/max capacity that launch real instances, replace unhealthy ones, and scale out and in on the members' measured CPU | `/api/v1/autoscaling/groups` |
+| **Billing** | Cost estimates per instance type, usage summaries, CSV/JSON cost export, and rightsizing advice from each instance's own measured CPU (no data, no advice) | `/api/v1/billing` |
+| **Chaos** | Kill a random instance's real process and check that its Auto Scaling group replaces it | `/api/v1/chaos` |
 
 There are three ways to use it: a **Swing desktop console**, the **REST API** (with Swagger UI), and the
 **`minicloud` command-line client**, which is also written in Java.
@@ -160,7 +162,8 @@ minicloud lambda logs hello
 # Costs, chaos, live events and benchmarks
 minicloud billing estimate --instance-type T2_MICRO
 minicloud billing recommendations
-minicloud chaos terminate-random
+minicloud autoscaling create web --min 2 --max 4
+minicloud chaos terminate-random --asg web
 minicloud watch tasks
 minicloud bench server
 ```
@@ -202,8 +205,15 @@ URLs and per-chunk streaming signatures.
   header, and each user only sees their own account's tasks and metrics.
 - **Accounts are isolated.** Every account owner is the administrator (root) of their own account only.
   Reading, changing or deleting another account's buckets, websites, instances, functions, triggers,
-  databases, routes, users or keys returns `403` (or `404`), over both the REST API and the S3 API; S3
-  bucket names are global, so a taken name returns `409`. `CrossAccountAccessIntegrationTest` covers this.
+  databases, routes, users, keys, VPCs, log streams, alarms, tasks, audit logs, DNS zones, queues and
+  topics returns `403` (or `404`), over both the REST API and the S3 API. Queue, topic and function names
+  are per account, as on AWS; S3 bucket names are global, so a taken name returns `409`.
+  `CrossAccountAccessIntegrationTest` and `AccountIsolationIntegrationTest` cover this.
+- **IAM users get only what their policies allow.** The account's root user may do anything; every other
+  user is checked against their attached and inline policies on each call, with the request's client
+  address as `aws:SourceIp`. A policy that cannot be parsed, or a condition the evaluator does not know,
+  counts as a deny, and such policies are refused with `400` when they are saved.
+  `PolicyEvaluatorTest` and `IamEnforcementIntegrationTest` cover this.
 - **No request forgery through the proxy.** Routes cannot point at the cloud metadata address, other
   link-local or multicast addresses, or MiniCloud itself, and redirects are not followed.
 - **Browsers only from allowed origins.** CORS and WebSocket handshakes accept the origins in
@@ -262,7 +272,8 @@ Numbers depend on the machine, so MiniCloud measures them instead of quoting the
   against the example signatures in AWS's own documentation), encryption, rate limiting and the benchmark.
 - **Integration tests** start the real Spring Boot server on a random port, many of them on an empty database
   built only by the Flyway migrations. They cover the 401/403 rules, signed and forged S3 requests,
-  multi-tenant isolation, S3-to-Lambda triggers, chaos and self-healing, and the CLI driving the real server.
+  multi-tenant isolation, IAM policy enforcement, SQS/SNS semantics, S3 listing and counters, Route 53
+  resolution, Auto Scaling with chaos and self-healing on real processes, and the CLI driving the real server.
 - **CI** (GitHub Actions) builds and tests every push on Ubuntu with JDK 17 and builds the Docker image.
 
 ---
@@ -315,7 +326,8 @@ Known limits:
 - It imitates AWS behaviour; it does not reproduce every AWS API, error code or edge case.
 - Instances and functions run on the host (or in Docker) without strong resource isolation: only run code
   you trust.
-- SQS queues live in memory and are lost on restart.
+- SQS queues and SNS topics live in memory and are lost on restart. SNS delivers to `sqs`, `lambda` and
+  `http` subscriptions; `https`, email and SMS are refused rather than faked.
 - One server only: there is no clustering or replication.
 
 ---

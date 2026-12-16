@@ -17,6 +17,12 @@ public interface InstanceRepository extends JpaRepository<Instance, UUID> {
     List<Instance> findByAccountId(String accountId);
     Optional<Instance> findByIdAndAccountId(UUID id, String accountId);
     List<Instance> findByState(InstanceState state);
+    List<Instance> findByAutoScalingGroupIdAndStateNot(UUID autoScalingGroupId, InstanceState state);
+
+    /** Saves a CPU sample without touching the version, so it never conflicts with a state change. */
+    @Modifying(clearAutomatically = true) @Transactional
+    @Query("UPDATE Instance i SET i.cpuUsage = :cpu, i.lastHeartbeat = :at WHERE i.id = :id")
+    int recordUsage(@Param("id") UUID id, @Param("cpu") double cpu, @Param("at") java.time.LocalDateTime at);
     List<Instance> findByStateNot(InstanceState state);
     List<Instance> findByAccountIdAndState(String accountId, InstanceState state);
     List<Instance> findByAccountIdAndStateNot(String accountId, InstanceState state);

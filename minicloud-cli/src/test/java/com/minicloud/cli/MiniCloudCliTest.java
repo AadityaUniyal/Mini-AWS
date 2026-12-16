@@ -53,7 +53,7 @@ class MiniCloudCliTest {
 
         CliRunner.Result help = cli.run("--help");
         assertEquals(0, help.exitCode(), help::toString);
-        for (String command : new String[]{"config", "auth", "ec2", "s3", "lambda", "billing", "chaos", "watch", "bench"}) {
+        for (String command : new String[]{"config", "auth", "ec2", "s3", "lambda", "billing", "autoscaling", "chaos", "watch", "bench"}) {
             assertTrue(help.out().contains(command), "help should list " + command);
         }
     }
