@@ -48,7 +48,16 @@ jobs:
     - name: Build and Test with Maven
       run: |
         chmod +x mvnw
-        ./mvnw clean package
+        set -o pipefail
+        ./mvnw clean package 2>&1 | tee build.log
+
+    # Failing tests as annotations, readable on the run page and through the API without the log.
+    - name: Report failing tests
+      if: failure()
+      run: |
+        grep -E '^\[ERROR\]   [A-Za-z]' build.log | head -10 | while IFS= read -r line; do
+          echo "::error title=Test failure::${line#\[ERROR\]   }"
+        done
 
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@v3
