@@ -38,9 +38,14 @@ Every HTTP request passes through these filters, in order:
    hosting, and `@PreAuthorize` checks roles on admin-only endpoints. Failures return JSON (or S3-style XML
    under `/s3`) with `401` for "not logged in" and `403` for "not allowed".
 
-Every lookup of another object (bucket, instance, function, user, key) ends in
+Every lookup of another object (bucket, instance, function, trigger, database, route, user, key) ends in
 `SecurityUtils.validateAccountOwnership`, which rejects any caller from a different account with `403`.
-Root and `ADMIN` mean "administrator of this account"; they give no access to other accounts.
+Root and `ADMIN` mean "administrator of this account"; they give no access to other accounts. Names that
+are unique only inside an account (Lambda functions, routes) are always looked up together with the
+caller's account, so two accounts can both have a function called `hello` without ever reaching each other's.
+
+Browsers may call the API only from the origins in `minicloud.cors.allowed-origins` (localhost by default),
+and credentials mode is off: authentication is a header, never a cookie.
 
 Keys and the first admin password are created on first start by `auth/ServerSecrets` and kept in
 `minicloud-data/secrets/`, so no secret is written in the source code.
@@ -58,6 +63,13 @@ Keys and the first admin password are created on first start by `auth/ServerSecr
 ### EC2 (`compute/`)
 - `InstanceStateMachine` allows only valid moves between `PENDING`, `RUNNING`, `STOPPING`, `STOPPED` and
   `TERMINATED`; anything else is rejected ([ADR-002](adr/ADR-002-instance-state-machine.md)).
+- Start, stop and terminate first claim the instance with a compare-and-set `UPDATE ... WHERE state = ?`
+  that commits at once (`STOPPED -> PENDING`, `RUNNING -> STOPPING`, `-> TERMINATED`), and only then touch
+  a process or container. A second request for the same instance finds it `PENDING` or `STOPPING` and gets
+  `409`. Without this, eight simultaneous start requests launched eight processes, seven of them untracked
+  (`InstanceStateRaceIntegrationTest` checks it). Starting a running instance or stopping a stopped one
+  changes nothing, as on AWS.
+- IAM policies are evaluated for the caller, not for the user who launched the instance.
 - `RuntimeFactory` picks where an instance runs. With `minicloud.execution.mode=AUTO` (the default) it uses
   Docker (`alpine` containers) if `docker info` succeeds, otherwise a local process. `LOCAL`, `DOCKER` and
   `MOCK` force one choice.
@@ -71,7 +83,10 @@ Keys and the first admin password are created on first start by `auth/ServerSecr
   `InputStream`, so memory use does not grow with file size
   ([ADR-004](adr/ADR-004-byte-range-streaming.md)).
 - `AwsS3WireController` maps the path-style S3 XML API (`/s3/{bucket}/{key}`) onto the same storage service.
-- `WebsiteController` serves a bucket as a static website under `/site/`.
+- `WebsiteController` serves a bucket as a static website under `/api/v1/site/{bucket}/` without a login,
+  once its owner has turned website hosting on. Only the owner can turn it on.
+- A public-read bucket can be listed and downloaded by other accounts; uploads and deletes always need the
+  owner.
 
 ### Lambda (`lambda/`)
 - A function's code is a file in a bucket. `LambdaExecutionService` copies it to a temporary folder and runs
@@ -85,15 +100,31 @@ Keys and the first admin password are created on first start by `auth/ServerSecr
   saved in `lambda_invocation_logs`.
 - `s3_lambda_triggers` links a bucket event (`OBJECT_CREATED`, `OBJECT_DELETED`) to a function. On upload,
   an AWS-style S3 event JSON is built and the function is invoked asynchronously as a background task.
+  A trigger can only join a bucket and a function of the same account, and the function is looked up in
+  the bucket's account.
 
 ### RDS (`rds/`)
-- Creating a database instance starts a real H2 TCP server on its own port, so you can connect to it with
-  any JDBC client (`jdbc:h2:tcp://localhost:<port>/<db>`).
+- Creating a database instance creates an H2 database owned by the master user, then starts an H2 TCP
+  server for it on its own port, so any JDBC client can connect with
+  `jdbc:h2:tcp://localhost:<port>/<db>` and the master user's name and password.
+- The database checks the password itself; MiniCloud stores only a BCrypt hash of it. There is no `sa`
+  user with an empty password.
+- The server accepts connections from this machine only (no `-tcpAllowOthers`) and cannot be asked to
+  create new databases (no `-ifNotExists`, which H2 documents as a way to run code on the host).
+- Each instance has its own folder under `minicloud-data/rds/<account>/<instance-id>/`, which is deleted
+  with the instance.
 
 ### Networking (`route/`)
-- VPCs and subnets (`vpc_networks`, `vpc_subnets`) with CIDR address allocation (`VpcAddressAllocator`,
-  `CidrMatcher`), network ACLs, Route 53 style hosted zones and records.
-- `ProxyService` forwards requests to registered targets and health-checks them every 30 seconds.
+- VPCs and subnets (`vpc_networks`, `vpc_subnets`), network ACLs (`CidrMatcher`), Route 53 style hosted
+  zones and records.
+- `ProxyService` is a small application load balancer. `POST /routes` registers a target with a host
+  pattern or a path prefix; requests to `/proxy/...` are forwarded to the caller's own matching route, and
+  targets are health-checked every 30 seconds.
+- `ProxyTargetPolicy` guards against server-side request forgery. Targets on link-local addresses
+  (including the `169.254.169.254` metadata service), the unspecified address, multicast and MiniCloud's own
+  port are refused when the route is created and again on every request. The host is resolved once and the
+  proxy connects to that address, so DNS rebinding cannot swap it. Redirects are returned to the client,
+  not followed, and the caller's `Authorization` and `Cookie` headers are never forwarded.
 
 ### Messaging (`messaging/`)
 - `SqsService`: standard and FIFO queues in memory, visibility timeouts (checked every second),

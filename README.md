@@ -39,7 +39,7 @@ AWS and is not meant to run in production.
 | **S3** | Buckets and objects stored on disk with metadata in the database, byte-range downloads (HTTP 206), static website hosting | `/api/v1/storage`, `/api/v1/site` |
 | **S3 wire API** | A path-style subset of the real S3 XML API, authenticated with AWS Signature Version 4 | `/s3` |
 | **Lambda** | Functions in Python, Node.js, Java or Bash run as local processes (or in a container with the `DOCKER` runtime); any other runtime is rejected with `400`; can be triggered by S3 uploads | `/api/v1/lambda` |
-| **RDS** | Each "database instance" is a real H2 database server listening on its own TCP port | `/api/v1/rds` |
+| **RDS** | Each "database instance" is a real H2 database server on its own local TCP port; only its master user can log in | `/api/v1/rds` |
 | **VPC / networking** | VPCs, subnets with CIDR allocation, security groups, network ACLs, Route 53 style DNS records | `/api/v1/vpc`, `/api/v1/networking/nacls`, `/api/v1/route53` |
 | **SQS / SNS** | In-memory standard and FIFO queues, visibility timeouts, dead-letter queues, topic fan-out | `/api/v1/messaging` |
 | **CloudWatch** | Host metrics (via OSHI), alarms, audit log, live task and metric feeds over WebSocket | `/api/v1/monitoring`, `/ws-events/**` |
@@ -201,8 +201,13 @@ URLs and per-chunk streaming signatures.
   a logged-in user without the right role gets `403`. WebSocket feeds (`/ws-events/**`) need the same
   header, and each user only sees their own account's tasks and metrics.
 - **Accounts are isolated.** Every account owner is the administrator (root) of their own account only.
-  Reading, changing or deleting another account's buckets, instances, functions, users or keys returns
-  `403`, over both the REST API and the S3 API; S3 bucket names are global, so a taken name returns `409`.
+  Reading, changing or deleting another account's buckets, websites, instances, functions, triggers,
+  databases, routes, users or keys returns `403` (or `404`), over both the REST API and the S3 API; S3
+  bucket names are global, so a taken name returns `409`. `CrossAccountAccessIntegrationTest` covers this.
+- **No request forgery through the proxy.** Routes cannot point at the cloud metadata address, other
+  link-local or multicast addresses, or MiniCloud itself, and redirects are not followed.
+- **Browsers only from allowed origins.** CORS and WebSocket handshakes accept the origins in
+  `MINICLOUD_CORS_ORIGINS` (localhost by default).
 - **S3 wire requests are verified, not trusted.** The server recomputes the AWS Signature V4 from the stored
   access-key secret, checks that the `host` header was signed, and rejects requests more than 15 minutes
   old. Access-key secrets are stored encrypted with AES-256-GCM, because checking a signature needs the
@@ -224,6 +229,7 @@ All settings can be changed with environment variables:
 | `MINICLOUD_MASTER_KEY` | generated | Base64 AES key that encrypts access-key secrets |
 | `MINICLOUD_API_RATE_LIMIT` / `MINICLOUD_AUTH_RATE_LIMIT` | `120` / `15` | Requests per minute per IP |
 | `MINICLOUD_TRUSTED_PROXIES` | empty | Comma-separated proxy IPs allowed to set `X-Forwarded-For` |
+| `MINICLOUD_CORS_ORIGINS` | `http://localhost:*,http://127.0.0.1:*` | Web origins allowed to call the API from a browser |
 | `MINICLOUD_H2_CONSOLE` | `false` | Turn on `/h2-console` for local debugging |
 | `MINICLOUD_MODE` | `WEB` | `WEB` or `DESKTOP` (same as `--mode=`) |
 
