@@ -324,6 +324,10 @@ Numbers depend on the machine, so MiniCloud measures them instead of quoting the
 ./mvnw test -pl minicloud-cli     # only the CLI
 ```
 
+282 tests in 42 classes: 254 in the server, 28 in the CLI. On a machine without the language images
+pulled, 4 Docker function tests are skipped, and the host Bash test is skipped where `bash` cannot run; with no Docker at all,
+the Docker test classes are skipped and everything else still runs.
+
 - **Unit tests** cover the instance state machine, the ring buffer, billing maths, the SigV4 verifier (checked
   against the example signatures in AWS's own documentation), encryption, rate limiting and the benchmark.
 - **Integration tests** start the real Spring Boot server on a random port, many of them on an empty database
