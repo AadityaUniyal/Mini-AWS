@@ -7,6 +7,10 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import com.minicloud.api.compute.runtime.LaunchSpec;
+import com.minicloud.api.compute.runtime.LocalProcessRuntime;
+import org.mockito.Mockito;
+import org.springframework.boot.test.mock.mockito.SpyBean;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -24,8 +28,14 @@ import static org.junit.jupiter.api.Assertions.*;
  * Many start requests for one stopped instance at the same moment must start exactly one
  * process. Each losing request is told so (409) or, if it arrives after the winner finished,
  * sees an already running instance; none may launch a second, untracked process.
+ *
+ * <p>The tests run on the local-process runtime; a spy on it counts the launches. Counting
+ * child processes instead was flaky: other parts of the server briefly start processes too.
  */
 class InstanceStateRaceIntegrationTest extends FreshSchemaIntegrationTestSupport {
+
+    @SpyBean
+    LocalProcessRuntime runtime;
 
     private static final int RACERS = 8;
 
@@ -43,7 +53,7 @@ class InstanceStateRaceIntegrationTest extends FreshSchemaIntegrationTestSupport
     void concurrentStartsLaunchOneProcess() throws Exception {
         admin = loginAsSeededAdmin();
         instanceId = launchAndStop();
-        long childrenBefore = liveChildProcesses();
+        Mockito.clearInvocations(runtime);
 
         CountDownLatch go = new CountDownLatch(1);
         ExecutorService pool = Executors.newFixedThreadPool(RACERS);
@@ -73,7 +83,11 @@ class InstanceStateRaceIntegrationTest extends FreshSchemaIntegrationTestSupport
 
         JsonNode instance = ok(call(HttpMethod.GET, "/api/v1/compute/instances/" + instanceId, null, admin)).path("data");
         assertEquals("RUNNING", instance.path("state").asText());
-        assertEquals(1, liveChildProcesses() - childrenBefore, "exactly one process was started for " + RACERS + " requests");
+        long launches = Mockito.mockingDetails(runtime).getInvocations().stream()
+                .filter(call -> call.getMethod().getName().equals("launch"))
+                .filter(call -> instanceId.equals(((LaunchSpec) call.getArgument(0)).getInstanceId().toString()))
+                .count();
+        assertEquals(1, launches, "exactly one process was started for " + RACERS + " requests");
     }
 
     @Test
@@ -106,9 +120,5 @@ class InstanceStateRaceIntegrationTest extends FreshSchemaIntegrationTestSupport
         ResponseEntity<String> stopped = call(HttpMethod.POST, "/api/v1/compute/instances/" + id + "/stop", null, admin);
         assertEquals("STOPPED", ok(stopped).path("data").path("state").asText());
         return id;
-    }
-
-    private static long liveChildProcesses() {
-        return ProcessHandle.current().children().filter(ProcessHandle::isAlive).count();
     }
 }
