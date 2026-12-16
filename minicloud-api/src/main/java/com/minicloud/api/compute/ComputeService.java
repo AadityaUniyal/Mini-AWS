@@ -247,6 +247,13 @@ public class ComputeService {
 
     /** Moves the instance from the state it was read in to {@code to}, or fails with 409. */
     private void claim(Instance instance, InstanceState to) {
+        // Already in the in-between state means another request owns this change. The state
+        // machine treats X -> X as allowed, and a PENDING -> PENDING compare-and-set would succeed
+        // and launch a second process, so refuse it here.
+        if (instance.getState() == to) {
+            throw new IllegalStateException("Instance " + instance.getId() + " is already " + to
+                    + " because of another request; try again when it has finished");
+        }
         InstanceStateMachine.validateTransition(instance.getState(), to);
         if (instanceRepository.compareAndSetState(instance.getId(), instance.getState(), to) == 0) {
             throw new IllegalStateException("Instance " + instance.getId()
