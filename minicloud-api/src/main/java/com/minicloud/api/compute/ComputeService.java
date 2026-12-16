@@ -9,13 +9,13 @@ import com.minicloud.api.domain.*;
 import com.minicloud.api.dto.ExecRequest;
 import com.minicloud.api.dto.ExecResponse;
 import com.minicloud.api.dto.InstanceResponse;
+import com.minicloud.api.exception.ResourceNotFoundException;
 import com.minicloud.api.iam.PolicyEvaluator;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -41,7 +41,11 @@ public class ComputeService {
 
     private static final DateTimeFormatter FMT = DateTimeFormatter.ISO_LOCAL_DATE_TIME;
 
-    @Transactional
+    /**
+     * Not @Transactional: the PENDING row is committed before the process starts, so a failed
+     * launch leaves a FAILED instance behind. Inside one transaction the exception rolled the
+     * row back, and the FAILED state the code saved was never seen.
+     */
     public InstanceResponse launchInstance(UUID userId, String accountId, String name, String typeStr, UUID subnetId, UUID securityGroupId, String command) {
         checkPermission(userId, "ec2:RunInstances", "arn:aws:ec2:*:*:instance/*");
         
@@ -140,45 +144,39 @@ public class ComputeService {
         return toResponse(saved);
     }
 
-    @Transactional
+    /*
+     * Start, stop and terminate are deliberately not @Transactional. Each first moves the
+     * instance to an in-between state with a compare-and-set UPDATE that commits at once
+     * (STOPPED -> PENDING, RUNNING -> STOPPING, ... -> TERMINATED). A second request for the
+     * same instance then sees that state and is refused with 409 before it can start or stop a
+     * process. Checking the state and saving at the end, as before, let two requests both pass
+     * the check and both launch a process, and the loser's process was left running untracked.
+     */
+
     public void terminateInstance(UUID instanceId) {
-        Instance instance = instanceRepository.findById(instanceId)
-                .orElseThrow(() -> new RuntimeException("Instance not found: " + instanceId));
-        
-        SecurityUtils.validateAccountOwnership(instance.getAccountId());
-        checkPermission(instance.getUserId(), "ec2:TerminateInstances", "arn:aws:ec2:*:*:instance/" + instanceId);
-
-        InstanceStateMachine.validateTransition(instance.getState(), InstanceState.TERMINATED);
-
-        ComputeRuntime runtime = runtimeFactory.getComputeRuntime();
-        RuntimeHandle handle = RuntimeHandle.builder()
-                .instanceId(instance.getId())
-                .containerId(instance.getContainerId())
-                .pid(instance.getPid())
-                .build();
-        runtime.terminate(handle);
-
-        instance.setState(InstanceState.TERMINATED);
-        instance.setPid(null);
-        instanceRepository.save(instance);
-
+        Instance instance = loadForAction(instanceId, "ec2:TerminateInstances");
+        if (instance.getState() == InstanceState.TERMINATED) {
+            return;                                   // already gone: nothing to do, as on AWS
+        }
+        claim(instance, InstanceState.TERMINATED);
+        try {
+            runtimeFactory.getComputeRuntime().terminate(handleOf(instance));
+        } finally {
+            Instance terminated = reload(instanceId);
+            terminated.setPid(null);
+            instance = instanceRepository.save(terminated);
+        }
         eventPublisher.publishEvent(new InstanceTerminatedEvent(this, instance));
-        
-        String username = userRepository.findById(instance.getUserId()).map(User::getUsername).orElse(instance.getUserId().toString());
-        auditService.recordSuccess(username, "EC2", "TerminateInstances", instance.getName());
+        auditService.recordSuccess(callerName(instance), "EC2", "TerminateInstances", instance.getName());
     }
 
-    @Transactional
     public InstanceResponse startInstance(UUID instanceId) {
-        Instance instance = instanceRepository.findById(instanceId)
-                .orElseThrow(() -> new RuntimeException("Instance not found: " + instanceId));
-        
-        SecurityUtils.validateAccountOwnership(instance.getAccountId());
-        checkPermission(instance.getUserId(), "ec2:StartInstances", "arn:aws:ec2:*:*:instance/" + instanceId);
-        
-        InstanceStateMachine.validateTransition(instance.getState(), InstanceState.RUNNING);
-        
-        ComputeRuntime runtime = runtimeFactory.getComputeRuntime();
+        Instance instance = loadForAction(instanceId, "ec2:StartInstances");
+        if (instance.getState() == InstanceState.RUNNING) {
+            return toResponse(instance);              // starting a running instance changes nothing
+        }
+        claim(instance, InstanceState.PENDING);
+
         LaunchSpec spec = LaunchSpec.builder()
                 .instanceId(instance.getId())
                 .instanceName(instance.getName())
@@ -187,55 +185,96 @@ public class ComputeService {
                 .instanceType(instance.getType().name())
                 .command(instance.getCommand())
                 .build();
+        RuntimeHandle handle;
+        try {
+            handle = runtimeFactory.getComputeRuntime().launch(spec);
+        } catch (RuntimeException e) {
+            Instance failed = reload(instanceId);
+            failed.setState(InstanceState.FAILED);
+            failed = instanceRepository.save(failed);
+            eventPublisher.publishEvent(new InstanceFailedEvent(this, failed, e.getMessage()));
+            throw new RuntimeException("Compute runtime launch failed: " + e.getMessage(), e);
+        }
 
-        RuntimeHandle handle = runtime.launch(spec);
-        instance.setState(InstanceState.RUNNING);
-        instance.setLaunchedAt(LocalDateTime.now());
-        instance.setPid(handle.getPid());
-        instance.setContainerId(handle.getContainerId());
-        Instance saved = instanceRepository.save(instance);
+        Instance started = reload(instanceId);
+        started.setState(InstanceState.RUNNING);
+        started.setLaunchedAt(LocalDateTime.now());
+        started.setPid(handle.getPid());
+        started.setContainerId(handle.getContainerId());
+        Instance saved = instanceRepository.save(started);
 
         eventPublisher.publishEvent(new InstanceStartedEvent(this, saved));
-        
-        String username = userRepository.findById(instance.getUserId()).map(User::getUsername).orElse(instance.getUserId().toString());
-        auditService.recordSuccess(username, "EC2", "StartInstances", instance.getName());
-        
+        auditService.recordSuccess(callerName(saved), "EC2", "StartInstances", saved.getName());
         return toResponse(saved);
     }
 
-    @Transactional
     public InstanceResponse stopInstance(UUID instanceId) {
+        Instance instance = loadForAction(instanceId, "ec2:StopInstances");
+        if (instance.getState() == InstanceState.STOPPED) {
+            return toResponse(instance);              // stopping a stopped instance changes nothing
+        }
+        claim(instance, InstanceState.STOPPING);
+        try {
+            runtimeFactory.getComputeRuntime().stop(handleOf(instance));
+        } catch (RuntimeException e) {
+            Instance failed = reload(instanceId);
+            failed.setState(InstanceState.FAILED);    // the process may still run: say so
+            instanceRepository.save(failed);
+            throw new RuntimeException("Compute runtime stop failed: " + e.getMessage(), e);
+        }
+
+        Instance stopped = reload(instanceId);
+        stopped.setState(InstanceState.STOPPED);
+        stopped.setPid(null);
+        Instance saved = instanceRepository.save(stopped);
+
+        eventPublisher.publishEvent(new InstanceStoppedEvent(this, saved));
+        auditService.recordSuccess(callerName(saved), "EC2", "StopInstances", saved.getName());
+        return toResponse(saved);
+    }
+
+    /** Loads an instance the caller owns and may act on, or throws 404 / 403. */
+    private Instance loadForAction(UUID instanceId, String action) {
         Instance instance = instanceRepository.findById(instanceId)
-                .orElseThrow(() -> new RuntimeException("Instance not found: " + instanceId));
-
+                .orElseThrow(() -> new ResourceNotFoundException("Instance not found: " + instanceId));
         SecurityUtils.validateAccountOwnership(instance.getAccountId());
-        checkPermission(instance.getUserId(), "ec2:StopInstances", "arn:aws:ec2:*:*:instance/" + instanceId);
+        // The caller's policies decide, not the owner's: a restricted IAM user must not be able
+        // to stop an instance just because the root user who launched it could.
+        UUID caller = SecurityUtils.getOptionalPrincipal().map(UserPrincipal::getUserId).orElse(instance.getUserId());
+        checkPermission(caller, action, "arn:aws:ec2:*:*:instance/" + instanceId);
+        return instance;
+    }
 
-        InstanceStateMachine.validateTransition(instance.getState(), InstanceState.STOPPED);
+    /** Moves the instance from the state it was read in to {@code to}, or fails with 409. */
+    private void claim(Instance instance, InstanceState to) {
+        InstanceStateMachine.validateTransition(instance.getState(), to);
+        if (instanceRepository.compareAndSetState(instance.getId(), instance.getState(), to) == 0) {
+            throw new IllegalStateException("Instance " + instance.getId()
+                    + " is being changed by another request; try again when it is no longer PENDING or STOPPING");
+        }
+    }
 
-        ComputeRuntime runtime = runtimeFactory.getComputeRuntime();
-        RuntimeHandle handle = RuntimeHandle.builder()
+    private Instance reload(UUID instanceId) {
+        return instanceRepository.findById(instanceId)
+                .orElseThrow(() -> new ResourceNotFoundException("Instance not found: " + instanceId));
+    }
+
+    private static RuntimeHandle handleOf(Instance instance) {
+        return RuntimeHandle.builder()
                 .instanceId(instance.getId())
                 .containerId(instance.getContainerId())
                 .pid(instance.getPid())
                 .build();
-        runtime.stop(handle);
+    }
 
-        instance.setState(InstanceState.STOPPED);
-        instance.setPid(null);
-        Instance saved = instanceRepository.save(instance);
-
-        eventPublisher.publishEvent(new InstanceStoppedEvent(this, saved));
-        
-        String username = userRepository.findById(instance.getUserId()).map(User::getUsername).orElse(instance.getUserId().toString());
-        auditService.recordSuccess(username, "EC2", "StopInstances", instance.getName());
-        
-        return toResponse(saved);
+    private String callerName(Instance instance) {
+        return SecurityUtils.getOptionalPrincipal().map(UserPrincipal::getUsername)
+                .orElseGet(() -> userRepository.findById(instance.getUserId()).map(User::getUsername).orElse("system"));
     }
 
     public ExecResponse execCommand(UUID instanceId, ExecRequest request) {
         Instance instance = instanceRepository.findById(instanceId)
-                .orElseThrow(() -> new RuntimeException("Instance not found: " + instanceId));
+                .orElseThrow(() -> new ResourceNotFoundException("Instance not found: " + instanceId));
 
         SecurityUtils.validateAccountOwnership(instance.getAccountId());
         if (instance.getState() != InstanceState.RUNNING) {
@@ -272,7 +311,7 @@ public class ComputeService {
 
     public InstanceResponse getInstance(UUID instanceId) {
         Instance instance = instanceRepository.findById(instanceId)
-                .orElseThrow(() -> new RuntimeException("Instance not found: " + instanceId));
+                .orElseThrow(() -> new ResourceNotFoundException("Instance not found: " + instanceId));
         SecurityUtils.validateAccountOwnership(instance.getAccountId());
         return toResponse(instance);
     }
@@ -327,12 +366,13 @@ public class ComputeService {
     }
 
     private void checkPermission(UUID userId, String action, String resource) {
-        if (userId == null) return;
-        userRepository.findById(userId).ifPresent(user -> {
-            if (!policyEvaluator.isAuthorized(user, action, resource)) {
-                auditService.recordFailure(user.getUsername(), "EC2", action, resource, "Access Denied");
-                throw new AccessDeniedException("Access Denied: " + action + " on " + resource);
-            }
-        });
+        User user = userId == null ? null : userRepository.findById(userId).orElse(null);
+        if (user == null) {
+            throw new AccessDeniedException("Access Denied: unknown user for " + action);
+        }
+        if (!policyEvaluator.isAuthorized(user, action, resource)) {
+            auditService.recordFailure(user.getUsername(), "EC2", action, resource, "Access Denied");
+            throw new AccessDeniedException("Access Denied: " + action + " on " + resource);
+        }
     }
 }
