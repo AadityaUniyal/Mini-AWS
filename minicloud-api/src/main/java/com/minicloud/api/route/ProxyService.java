@@ -6,18 +6,32 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
+import java.net.Inet6Address;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
 
 /**
- * ProxyService — MiniRoute core forwarding engine.
+ * MiniRoute: forwards {@code /proxy/**} requests to the backend of one of the caller's routes,
+ * the way an application load balancer does.
+ *
+ * <p>Every forward goes through, in order: the account's own routes only, {@link ProxyTargetPolicy}
+ * (no metadata service, no loop back into MiniCloud), the subnet's network ACL, and the
+ * instance's security group. The caller's MiniCloud credentials are never passed on.
  */
 @Slf4j
 @Service
@@ -30,151 +44,138 @@ public class ProxyService {
     private final SecurityGroupRepository securityGroupRepository;
     private final NetworkingAdvisor networkingAdvisor;
     private final NetworkAclService networkAclService;
+    private final ProxyTargetPolicy targetPolicy;
 
     private static final int HEALTH_TIMEOUT_MS  = 3_000;
     private static final int FORWARD_TIMEOUT_MS = 30_000;
 
+    /** Redirects go back to the client: following them here would skip the target check. */
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofMillis(FORWARD_TIMEOUT_MS))
-            .followRedirects(HttpClient.Redirect.NORMAL)
+            .followRedirects(HttpClient.Redirect.NEVER)
             .build();
 
-    private static final java.util.Set<String> BLOCKED_HOSTS = java.util.Set.of(
-        "127.0.0.1", "localhost", "0.0.0.0", "169.254.169.254", "::1"
-    );
+    /**
+     * Request headers not passed to the backend: hop-by-hop headers, headers the JDK client sets
+     * itself, and the caller's MiniCloud credentials, which belong to MiniCloud, not to the backend.
+     */
+    private static final Set<String> DROPPED_REQUEST_HEADERS = Set.of(
+            "host", "content-length", "transfer-encoding", "connection", "keep-alive", "upgrade",
+            "expect", "te", "trailer", "proxy-connection", "proxy-authorization",
+            "authorization", "cookie");
 
-    private boolean isBlockedTarget(String host) {
-        if (BLOCKED_HOSTS.contains(host.toLowerCase())) return false; // Allow local internal proxy target
-        try {
-            InetAddress addr = InetAddress.getByName(host);
-            return false;
-        } catch (Exception e) {
-            return true;
+    /** Response headers the servlet container computes itself. */
+    static final Set<String> DROPPED_RESPONSE_HEADERS = Set.of(
+            "content-length", "transfer-encoding", "connection", "keep-alive");
+
+    /**
+     * The caller's enabled route for this request: a route whose host pattern equals the Host
+     * header (port ignored), else the one with the longest path prefix that matches.
+     */
+    public Optional<Route> findMatchingRoute(String accountId, String hostHeader, String path) {
+        List<Route> routes = routeRepository.findByAccountIdAndEnabledTrue(accountId);
+        String host = hostWithoutPort(hostHeader);
+        Optional<Route> byHost = routes.stream()
+                .filter(r -> r.getHostPattern() != null && !r.getHostPattern().isBlank())
+                .filter(r -> r.getHostPattern().equalsIgnoreCase(host))
+                .findFirst();
+        if (byHost.isPresent()) {
+            return byHost;
         }
+        String requestPath = path == null || path.isEmpty() ? "/" : path;
+        return routes.stream()
+                .filter(r -> r.getDomainOrPath() != null && !r.getDomainOrPath().isBlank())
+                .filter(r -> requestPath.startsWith(r.getDomainOrPath()))
+                .max(Comparator.comparingInt(r -> r.getDomainOrPath().length()));
     }
 
-    public Optional<Route> findMatchingRoute(String host, String uri) {
-        List<Route> routes = routeRepository.findAllByEnabledTrue();
-        for (Route r : routes) {
-            if (r.getHostPattern() != null && !r.getHostPattern().isBlank()) {
-                if (host != null && host.equalsIgnoreCase(r.getHostPattern())) {
-                    return Optional.of(r);
-                }
-            }
-            if (r.getDomainOrPath() != null && !r.getDomainOrPath().isBlank()) {
-                if (uri != null && uri.startsWith(r.getDomainOrPath())) {
-                    return Optional.of(r);
-                }
-            }
-        }
-        return routes.isEmpty() ? Optional.empty() : Optional.of(routes.get(0));
-    }
-
+    /**
+     * @param path the request path after {@code /proxy}, with its query string
+     */
     public ProxyResponse forward(Route route, String path, String method,
-                                  java.util.Map<String, List<String>> incomingHeaders,
-                                  byte[] body) {
-
-        if (isBlockedTarget(route.getTargetHost())) {
-            log.warn("Proxy access BLOCKED for target: {}", route.getTargetHost());
-            return ProxyResponse.error(403, "Forbidden — blocked host");
+                                 Map<String, List<String>> incomingHeaders, byte[] body) {
+        InetAddress target;
+        try {
+            target = targetPolicy.resolveAllowedTarget(route.getTargetHost(), route.getTargetPort());
+        } catch (IllegalArgumentException e) {
+            log.warn("Proxy blocked for route '{}': {}", route.getName(), e.getMessage());
+            return ProxyResponse.error(403, "Forbidden: " + e.getMessage());
         }
 
-        // ── Network ACL (NACL) & Security Group Enforcement ──
-        java.util.UUID subnetId = null;
-        if (route.getEc2InstanceId() != null) {
-            Instance inst = instanceRepository.findById(route.getEc2InstanceId()).orElse(null);
-            if (inst != null) {
-                subnetId = inst.getSubnetId();
-            }
-        }
-        
+        UUID subnetId = route.getEc2InstanceId() == null ? null
+                : instanceRepository.findById(route.getEc2InstanceId()).map(Instance::getSubnetId).orElse(null);
         if (subnetId != null && !networkAclService.isTrafficAllowed(subnetId, route.getTargetPort(), "TCP", "0.0.0.0/0")) {
-            log.warn("Proxy access BLOCKED by Network ACL for route '{}' to {}:{}", 
+            log.warn("Proxy blocked by network ACL for route '{}' to {}:{}",
                     route.getName(), route.getTargetHost(), route.getTargetPort());
-            return ProxyResponse.error(403, "Forbidden — access blocked by Network ACL rules.");
+            return ProxyResponse.error(403, "Forbidden: blocked by the subnet's network ACL");
         }
-
         if (!isAllowedBySecurityGroup(route)) {
-            log.warn("Proxy access BLOCKED by Security Group for route '{}' to {}:{}", 
+            log.warn("Proxy blocked by security group for route '{}' to {}:{}",
                     route.getName(), route.getTargetHost(), route.getTargetPort());
-            return ProxyResponse.error(403, "Forbidden — access blocked by Security Group rules.");
+            return ProxyResponse.error(403, "Forbidden: blocked by the security group");
         }
 
-        String targetUrl = "http://" + route.getTargetHost() + ":" + route.getTargetPort();
-
-        String forwardPath = path != null ? path : "/";
-        if (route.getStripPrefix() != null && !route.getStripPrefix().isBlank()
-                && forwardPath.startsWith(route.getStripPrefix())) {
-            forwardPath = forwardPath.substring(route.getStripPrefix().length());
+        String forwardPath = path == null || path.isEmpty() ? "/" : path;
+        String strip = route.getStripPrefix();
+        if (strip != null && !strip.isBlank() && forwardPath.startsWith(strip)) {
+            forwardPath = forwardPath.substring(strip.length());
         }
-
-        String fullUrl = targetUrl + (forwardPath.startsWith("/") ? forwardPath : "/" + forwardPath);
-        log.debug("Proxying {} {} → {}", method, path, fullUrl);
+        if (!forwardPath.startsWith("/")) {
+            forwardPath = "/" + forwardPath;
+        }
+        URI uri = URI.create("http://" + literal(target) + ":" + route.getTargetPort() + forwardPath);
+        log.debug("Proxying {} {} -> {}", method, path, uri);
 
         try {
-            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
-                    .uri(URI.create(fullUrl))
-                    .timeout(Duration.ofMillis(FORWARD_TIMEOUT_MS));
-
+            HttpRequest.Builder request = HttpRequest.newBuilder(uri).timeout(Duration.ofMillis(FORWARD_TIMEOUT_MS));
             if (incomingHeaders != null) {
-                incomingHeaders.forEach((header, values) -> {
-                    String lower = header.toLowerCase();
-                    if (!lower.equals("host") && !lower.equals("content-length")
-                            && !lower.equals("transfer-encoding") && !lower.equals("connection")) {
-                        try {
-                            reqBuilder.header(header, String.join(", ", values));
-                        } catch (Exception ignored) {}
+                incomingHeaders.forEach((name, values) -> {
+                    String lower = name.toLowerCase(Locale.ROOT);
+                    if (!DROPPED_REQUEST_HEADERS.contains(lower) && !lower.startsWith("x-amz-")) {
+                        values.forEach(value -> request.header(name, value));
                     }
                 });
             }
+            request.header("X-Forwarded-By", "MiniRoute");
+            request.header("X-Forwarded-Host", route.getTargetHost());
+            request.method(method == null ? "GET" : method, body == null || body.length == 0
+                    ? HttpRequest.BodyPublishers.noBody()
+                    : HttpRequest.BodyPublishers.ofByteArray(body));
 
-            reqBuilder.header("X-Forwarded-By", "MiniRoute/1.0");
-            reqBuilder.header("X-Forwarded-Host", route.getHostPattern() != null ? route.getHostPattern() : "localhost");
-
-            HttpRequest.BodyPublisher publisher = (body != null && body.length > 0)
-                    ? HttpRequest.BodyPublishers.ofByteArray(body)
-                    : HttpRequest.BodyPublishers.noBody();
-
-            reqBuilder.method(method != null ? method : "GET", publisher);
-
-            HttpResponse<byte[]> resp = httpClient.send(reqBuilder.build(),
-                    HttpResponse.BodyHandlers.ofByteArray());
-
-            route.setRequestCount(route.getRequestCount() + 1);
-            routeRepository.save(route);
-
-            return new ProxyResponse(resp.statusCode(), resp.headers().map(), resp.body());
-
+            HttpResponse<byte[]> response = httpClient.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
+            routeRepository.incrementRequestCount(route.getId());
+            return new ProxyResponse(response.statusCode(), response.headers().map(), response.body());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return ProxyResponse.error(502, "Bad Gateway: interrupted");
         } catch (Exception e) {
-            log.error("Proxy forward failed for route '{}': {}", route.getName(), e.getMessage());
-            return ProxyResponse.error(502, "Bad Gateway — backend unreachable: " + e.getMessage());
+            log.warn("Proxy forward failed for route '{}': {}", route.getName(), e.toString());
+            return ProxyResponse.error(502, "Bad Gateway: backend unreachable");
         }
     }
 
     @Scheduled(fixedDelay = 30_000)
     public void runHealthChecks() {
-        List<Route> routes = routeRepository.findAllByEnabledTrue();
-        for (Route route : routes) {
-            boolean wasHealthy = route.isHealthy();
-            boolean nowHealthy = ping(route.getTargetHost(), route.getTargetPort());
-            route.setHealthy(nowHealthy);
-            route.setLastHealthCheck(LocalDateTime.now());
-            routeRepository.save(route);
-
-            if (wasHealthy != nowHealthy) {
-                log.warn("Route '{}' health changed: {} → {}",
-                        route.getName(), wasHealthy ? "HEALTHY" : "UNHEALTHY", nowHealthy ? "HEALTHY" : "UNHEALTHY");
+        for (Route route : routeRepository.findAllByEnabledTrue()) {
+            boolean nowHealthy = isTargetHealthy(route.getTargetHost(), route.getTargetPort());
+            if (route.isHealthy() != nowHealthy) {
+                log.warn("Route '{}' is now {}", route.getName(), nowHealthy ? "HEALTHY" : "UNHEALTHY");
             }
+            // A targeted update: saving the whole entity would race with request counting.
+            routeRepository.updateHealth(route.getId(), nowHealthy, LocalDateTime.now());
         }
     }
 
+    /** A TCP connect to an allowed target; a target the policy blocks is never contacted. */
     public boolean isTargetHealthy(String host, int port) {
-        return ping(host, port);
-    }
-
-    private boolean ping(String host, int port) {
-        try (java.net.Socket s = new java.net.Socket()) {
-            s.connect(new java.net.InetSocketAddress(host, port), HEALTH_TIMEOUT_MS);
+        InetAddress target;
+        try {
+            target = targetPolicy.resolveAllowedTarget(host, port);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(target, port), HEALTH_TIMEOUT_MS);
             return true;
         } catch (java.io.IOException e) {
             return false;
@@ -182,41 +183,41 @@ public class ProxyService {
     }
 
     private boolean isAllowedBySecurityGroup(Route route) {
-        com.minicloud.api.domain.SecurityGroup sg = null;
-
+        SecurityGroup sg = null;
         if (route.getEc2InstanceId() != null) {
             sg = instanceRepository.findById(route.getEc2InstanceId())
                     .flatMap(i -> i.getSecurityGroupId() != null ? securityGroupRepository.findById(i.getSecurityGroupId()) : Optional.empty())
                     .orElse(null);
         }
-
-        if (sg == null && "localhost".equals(route.getTargetHost())) {
-            sg = instanceRepository.findAll().stream()
-                    .filter(i -> i.getCommand() != null && i.getCommand().contains(String.valueOf(route.getTargetPort())))
-                    .findFirst()
-                    .flatMap(i -> i.getSecurityGroupId() != null ? securityGroupRepository.findById(i.getSecurityGroupId()) : Optional.empty())
-                    .orElse(null);
-        }
-
         if (sg == null) {
             sg = rdsRepository.findByPort(route.getTargetPort())
-                    .flatMap(i -> i.getSecurityGroupId() != null ? securityGroupRepository.findById(i.getSecurityGroupId()) : Optional.empty())
+                    .filter(db -> route.getAccountId() != null && route.getAccountId().equals(db.getAccountId()))
+                    .flatMap(db -> db.getSecurityGroupId() != null ? securityGroupRepository.findById(db.getSecurityGroupId()) : Optional.empty())
                     .orElse(null);
         }
-
-        if (sg == null) {
-            return true;
-        }
-
-        return networkingAdvisor.isIngressAllowed(sg, route.getTargetPort(), 
-                SecurityGroupRule.Protocol.TCP, "0.0.0.0/0");
+        return sg == null || networkingAdvisor.isIngressAllowed(sg, route.getTargetPort(), SecurityGroupRule.Protocol.TCP, "0.0.0.0/0");
     }
 
-    public record ProxyResponse(int statusCode,
-                                 java.util.Map<String, List<String>> headers,
-                                 byte[] body) {
+    private static String hostWithoutPort(String hostHeader) {
+        if (hostHeader == null) {
+            return "";
+        }
+        if (hostHeader.startsWith("[")) {                       // [::1]:8080
+            int end = hostHeader.indexOf(']');
+            return end > 0 ? hostHeader.substring(1, end) : hostHeader;
+        }
+        int colon = hostHeader.indexOf(':');
+        return colon >= 0 ? hostHeader.substring(0, colon) : hostHeader;
+    }
+
+    private static String literal(InetAddress address) {
+        return address instanceof Inet6Address ? "[" + address.getHostAddress() + "]" : address.getHostAddress();
+    }
+
+    public record ProxyResponse(int statusCode, Map<String, List<String>> headers, byte[] body) {
         public static ProxyResponse error(int code, String message) {
-            return new ProxyResponse(code, java.util.Map.of(), message.getBytes());
+            return new ProxyResponse(code, Map.of("Content-Type", List.of("text/plain; charset=utf-8")),
+                    message.getBytes(StandardCharsets.UTF_8));
         }
     }
 }

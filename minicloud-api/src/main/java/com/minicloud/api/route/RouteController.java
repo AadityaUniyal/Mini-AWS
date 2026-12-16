@@ -37,10 +37,16 @@ public class RouteController {
     private final ProxyService    proxyService;
     private final UserRepository  userRepository;
     private final com.minicloud.api.audit.AuditService auditService;
+    private final ProxyTargetPolicy targetPolicy;
 
+    /**
+     * A request to {@code /proxy/...} uses this route when its Host header equals
+     * {@code hostPattern}, or when the path after {@code /proxy} starts with {@code pathPrefix}.
+     */
     public record CreateRouteRequest(
             String name,
             String hostPattern,
+            String pathPrefix,
             String targetHost,
             int targetPort,
             String stripPrefix
@@ -50,6 +56,7 @@ public class RouteController {
             String id,
             String name,
             String hostPattern,
+            String pathPrefix,
             String targetHost,
             int targetPort,
             String stripPrefix,
@@ -77,12 +84,27 @@ public class RouteController {
             Authentication auth) {
 
         User user = getUser(auth);
+        if (req.name() == null || req.name().isBlank()) {
+            throw new IllegalArgumentException("Route name is required");
+        }
+        if (isBlank(req.hostPattern()) && isBlank(req.pathPrefix())) {
+            throw new IllegalArgumentException("Give a hostPattern or a pathPrefix, or the route can never match");
+        }
+        if (!isBlank(req.pathPrefix()) && !req.pathPrefix().startsWith("/")) {
+            throw new IllegalArgumentException("pathPrefix must start with /");
+        }
+        String targetHost = isBlank(req.targetHost()) ? "localhost" : req.targetHost().trim();
+        targetPolicy.resolveAllowedTarget(targetHost, req.targetPort());   // 400 with the reason
+        if (routeRepository.existsByName(req.name())) {
+            throw new IllegalStateException("A route named " + req.name() + " already exists");
+        }
         Route route = Route.builder()
                 .userId(user.getId())
                 .accountId(user.getAccountId())
                 .name(req.name())
-                .hostPattern(req.hostPattern())
-                .targetHost(req.targetHost() != null ? req.targetHost() : "localhost")
+                .hostPattern(isBlank(req.hostPattern()) ? null : req.hostPattern().trim())
+                .domainOrPath(isBlank(req.pathPrefix()) ? null : req.pathPrefix().trim())
+                .targetHost(targetHost)
                 .targetPort(req.targetPort())
                 .stripPrefix(req.stripPrefix())
                 .enabled(true)
@@ -185,10 +207,13 @@ public class RouteController {
             @RequestHeader HttpHeaders headers) throws IOException {
 
         String hostHeader = request.getHeader("Host");
-        String uri        = request.getRequestURI();
+        String entrance   = request.getContextPath() + "/proxy";
+        String path       = request.getRequestURI().substring(Math.min(entrance.length(), request.getRequestURI().length()));
+        String query      = request.getQueryString();
         byte[] body       = StreamUtils.copyToByteArray(request.getInputStream());
 
-        Optional<Route> matchingRoute = proxyService.findMatchingRoute(hostHeader, uri);
+        Optional<Route> matchingRoute = proxyService.findMatchingRoute(
+                SecurityUtils.getAuthenticatedAccountId(), hostHeader, path.isEmpty() ? "/" : path);
         if (matchingRoute.isEmpty()) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body("No matching route found".getBytes());
         }
@@ -202,19 +227,26 @@ public class RouteController {
 
         ProxyService.ProxyResponse resp = proxyService.forward(
                 matchingRoute.get(),
-                uri,
+                query == null ? path : path + "?" + query,
                 request.getMethod(),
                 headerMap,
                 body
         );
 
         HttpHeaders responseHeaders = new HttpHeaders();
-        resp.headers().forEach(responseHeaders::put);
-
-        return new ResponseEntity<>(resp.body(), responseHeaders, HttpStatus.valueOf(resp.statusCode()));
+        resp.headers().forEach((name, values) -> {
+            if (!ProxyService.DROPPED_RESPONSE_HEADERS.contains(name.toLowerCase(java.util.Locale.ROOT))) {
+                responseHeaders.put(name, values);
+            }
+        });
+        return ResponseEntity.status(resp.statusCode()).headers(responseHeaders).body(resp.body());
     }
 
     // ───────────────────── Helper ────────────────────────────────────
+
+    private static boolean isBlank(String value) {
+        return value == null || value.isBlank();
+    }
 
     private User getUser(Authentication auth) {
         if (auth == null) {
@@ -229,6 +261,7 @@ public class RouteController {
                 r.getId().toString(),
                 r.getName(),
                 r.getHostPattern(),
+                r.getDomainOrPath(),
                 r.getTargetHost(),
                 r.getTargetPort(),
                 r.getStripPrefix(),
