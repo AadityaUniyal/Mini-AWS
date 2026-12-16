@@ -35,10 +35,10 @@ AWS and is not meant to run in production.
 | Area | What MiniCloud actually does | REST base path |
 |---|---|---|
 | **IAM** | Accounts, root and IAM users, access keys. JSON policies are enforced on every S3, EC2, Lambda, RDS, SQS/SNS and Auto Scaling call: explicit deny wins, `*`/`?` wildcards, `NotAction`/`NotResource`, policy variables, and `IpAddress`, `String*`, `Date*`, `Numeric*`, `Bool` conditions (with `IfExists`) checked against the real request | `/api/v1/iam`, `/api/v1/auth` |
-| **EC2** | Instances move through a state machine (`PENDING → RUNNING → STOPPING → STOPPED → TERMINATED`). Each runs as a Docker `alpine` container when Docker is available, otherwise as a local process. A health monitor marks an instance `FAILED` when its process dies and samples its CPU use. You can run commands inside it. | `/api/v1/compute/instances` |
+| **EC2** | Instances move through a state machine (`PENDING → RUNNING → STOPPING → STOPPED → TERMINATED`). Each runs as a Docker `alpine` container when Docker is available (CPU and memory limits from its instance type, an optional port published on `127.0.0.1`), otherwise as a local process. Stop and start keep the container and its files; terminate removes it. A health monitor marks an instance `FAILED` when its process or container dies and samples its CPU use (`docker stats` for containers). You can run commands inside it. | `/api/v1/compute/instances` |
 | **S3** | Buckets and objects stored on disk with metadata in the database, byte-range downloads (HTTP 206), static website hosting | `/api/v1/storage`, `/api/v1/site` |
 | **S3 wire API** | A path-style subset of the real S3 XML API, authenticated with AWS Signature Version 4: `BucketNotEmpty`, `NoSuchBucket`, and sorted, paged listings (`ListObjects` markers and `ListObjectsV2` continuation tokens) | `/s3` |
-| **Lambda** | Functions in Python, Node.js, Java or Bash run as local processes (or in a container with the `DOCKER` runtime); any other runtime is rejected with `400`; can be triggered by S3 uploads | `/api/v1/lambda` |
+| **Lambda** | Functions in Python, Node.js, Java or Bash run in a throw-away container of their language's image when Docker is available (read-only, no network, no capabilities, memory/CPU/process limits), otherwise as local processes; the `DOCKER` runtime runs a shell handler in `alpine`. Any other runtime is rejected with `400`. Can be triggered by S3 uploads | `/api/v1/lambda` |
 | **RDS** | Each "database instance" is a real H2 database server on its own local TCP port; only its master user can log in | `/api/v1/rds` |
 | **VPC / networking** | VPCs, subnets with CIDR allocation, security groups and network ACLs that the reverse proxy enforces against the real client address (IPv4 and IPv6) | `/api/v1/vpc`, `/api/v1/networking/nacls`, `/routes`, `/proxy` |
 | **Route 53** | Hosted zones with validated A, AAAA, CNAME, TXT and MX records; a resolver that follows CNAME chains and wildcards and answers `NXDOMAIN`/`NODATA`; proxy targets in your zones resolve through it | `/api/v1/route53` |
@@ -79,19 +79,43 @@ There are three ways to use it: a **Swing desktop console**, the **REST API** (w
 - **Two start modes.** `WEB` runs only the server (headless). `DESKTOP` also opens the Swing console, which
   talks to the same server over HTTP.
 - **Database.** An H2 file database by default, or PostgreSQL with `--spring.profiles.active=postgres`.
-  The schema is created and upgraded by Flyway migrations (`V1` to `V5`); Hibernate only validates it.
+  The schema is created and upgraded by Flyway migrations (`V1` to `V7`); Hibernate only validates it.
 - **Long operations are tasks.** Launching an instance or invoking a function returns a task id at once;
   progress is saved in the database and pushed to `/ws-events/tasks`.
 
 A tour of each subsystem is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+### Java and Spring Boot in this project
+
+Where each language and framework feature is used, so you can find it in the code:
+
+| Feature | Where |
+|---|---|
+| Records, a sealed interface, switch expressions, text blocks, pattern matching for `instanceof` | `DockerClient.Result`, `SigV4Verifier.Result` (sealed, two records), `RuntimeFactory`, `RealTimeDbService` |
+| `ProcessBuilder` / `ProcessHandle`: child processes, process trees, CPU time | `LocalProcessRuntime`, `ProcessLambdaRuntime`, `InstanceCpuSampler` |
+| Concurrency: `CompletableFuture`, executors, `Semaphore`, `ReentrantLock`, atomics, a lock-free ring buffer | `ProcessLambdaRuntime` (pipe readers), `LambdaExecutionService` (50 calls per account), `DockerClient` (one pull per image), `LockFreeRingBufferQueue` |
+| Cryptography from the JDK: HMAC-SHA256, AES-GCM | `SigV4Verifier` (AWS Signature V4), `SecretCipher` |
+| `java.net.http.HttpClient` | the CLI, SNS HTTP delivery, the reverse proxy (`ProxyService`) |
+| Swing | the desktop console (`DESKTOP` mode) |
+| Spring MVC, Bean Validation, a global `@RestControllerAdvice` | every `*Controller`, `GlobalExceptionHandler` |
+| Spring Security: JWT and AWS SigV4 authentication, rate limiting and correlation ids as filters in one chain | `SecurityConfig`, `JwtFilter`, `SigV4Authenticator`, `RateLimitFilter`, `CorrelationIdFilter` |
+| Spring Data JPA: optimistic locking (`@Version`), compare-and-set `@Modifying` queries | `Instance`, `InstanceRepository.compareAndSetState` |
+| Flyway migrations with Hibernate in `validate` mode | `db/migration/V1`–`V7` |
+| Application events and `@EventListener` | instance lifecycle and CPU events → `RightsizingAdvisorService`, task updates → `TaskWebSocketHandler` |
+| `@Scheduled` loops | health checks, metrics, alarms, Auto Scaling |
+| WebSockets | live task progress and metrics (`/ws-events/...`) |
+| Spring Boot Actuator with custom health indicators | `HealthIndicators` (storage, Docker daemon) |
+| Resilience4j: a retry and a circuit breaker per function | `LambdaExecutionService` |
+| Profiles and externalised configuration | `application.properties`, `application-postgres.properties`, `@Profile("!test")` |
+| JUnit 5 with real servers: `@SpringBootTest(RANDOM_PORT)`, `@EnabledIf`, `@TempDir` | `src/test/...`, including the Docker tests |
 
 ---
 
 ## Running it
 
 **You need:** Java 17. Maven is not required; the included wrapper (`mvnw`) downloads it.
-**Optional:** Docker. With Docker running, EC2 instances run in containers; without it they run as local
-processes.
+**Optional:** Docker. With Docker running, EC2 instances run in containers and Lambda functions in
+containers of their language's image; without it both run as local processes. See [Docker](#docker) below.
 
 **1. Build** (compiles everything and runs all tests; add `-DskipTests` to skip them):
 
@@ -128,6 +152,38 @@ docker compose up --build
 ```
 
 The compose file keeps the database, files and keys in `./minicloud-data/` on the host.
+
+### Docker
+
+MiniCloud drives Docker through the `docker` command-line client (`DockerClient`). It finds the client on
+`PATH` or in the usual Docker Desktop folders (`%LOCALAPPDATA%\Programs\DockerDesktop\resources\bin`,
+`C:\Program Files\Docker\Docker\resources\bin`, `/usr/local/bin`, ...); set `MINICLOUD_DOCKER_BINARY`
+to use another one. Images are pulled the first time they are needed.
+
+| Setting | Values | Default |
+|---|---|---|
+| `MINICLOUD_EXECUTION_MODE` (`minicloud.execution.mode`) | `AUTO`, `DOCKER`, `LOCAL`, `MOCK` | `AUTO`: Docker if the daemon answers |
+| `MINICLOUD_LAMBDA_ISOLATION` (`minicloud.lambda.isolation`) | `AUTO`, `DOCKER`, `PROCESS` | `AUTO`: containers if the daemon answers |
+| `MINICLOUD_DOCKER_BINARY` (`minicloud.docker.binary`) | path to `docker` | found automatically |
+
+- **EC2 instances** run in `alpine:3.20` as `minicloud-ec2-<id>`, with `--memory` and `--cpus` from the
+  instance type (t2.micro 1 vCPU / 1 GiB up to m5.xlarge 4 vCPU / 16 GiB, capped at the CPUs Docker has),
+  a process limit and `no-new-privileges`. Launch with `"port": 80` and the port is published on a free
+  `127.0.0.1` port, returned as `hostPort`. The runtime is recorded per instance, so an instance launched
+  in Docker is always stopped, checked and terminated in Docker.
+- **Lambda functions** run as `docker run --rm -i` in `python:3.12-alpine`, `node:20-alpine`, `bash:5.2`
+  or `eclipse-temurin:17-jdk-alpine`, with the code's folder mounted read-only at `/var/task`, a read-only
+  root, `/tmp` as the only writable place, no network, all capabilities dropped, and memory, CPU and
+  process limits. A function that times out has its container removed.
+
+```bash
+# Launch a web server in a container and reach it
+curl -X POST localhost:8080/api/v1/compute/instances/launch -H "Authorization: Bearer $TOKEN" \
+     -H "Content-Type: application/json" \
+     -d '{"name":"web","type":"t2.small","port":80,"command":"echo \"read l; echo HTTP/1.0 200 OK; echo; echo hi\" > /tmp/h && nc -lk -p 80 -e sh /tmp/h"}'
+curl localhost:8080/api/v1/compute/instances -H "Authorization: Bearer $TOKEN"   # shows hostPort
+curl 127.0.0.1:<hostPort>/                                                       # hi
+```
 
 ---
 
@@ -274,7 +330,13 @@ Numbers depend on the machine, so MiniCloud measures them instead of quoting the
   built only by the Flyway migrations. They cover the 401/403 rules, signed and forged S3 requests,
   multi-tenant isolation, IAM policy enforcement, SQS/SNS semantics, S3 listing and counters, Route 53
   resolution, Auto Scaling with chaos and self-healing on real processes, and the CLI driving the real server.
-- **CI** (GitHub Actions) builds and tests every push on Ubuntu with JDK 17 and builds the Docker image.
+- **Docker tests** (`DockerRuntimeIntegrationTest`, `LambdaContainerTest`) run against a real Docker daemon
+  and are skipped when there is none: container limits, a published port answering HTTP, stop/start keeping
+  files, chaos `docker kill` and replacement, CPU from `docker stats`, and the function sandbox. The language
+  image tests run when the image is present (`docker pull python:3.12-alpine`, ...). Other tests always use
+  local processes (set in the Surefire configuration).
+- **CI** (GitHub Actions) builds and tests every push on Ubuntu with JDK 17, with Docker available and the
+  function images pulled first, so the Docker tests run there too; then it builds the Docker image.
 
 ---
 
@@ -324,8 +386,10 @@ The reasoning behind the main decisions is written up as Architecture Decision R
 Known limits:
 
 - It imitates AWS behaviour; it does not reproduce every AWS API, error code or edge case.
-- Instances and functions run on the host (or in Docker) without strong resource isolation: only run code
-  you trust.
+- Containers are not virtual machines: they share the host's kernel. Without Docker, instances and
+  functions are plain host processes with no isolation at all. Only run code you trust.
+- All instances share Docker's default network; VPCs, subnets and security groups are records, not real
+  network isolation.
 - SQS queues and SNS topics live in memory and are lost on restart. SNS delivers to `sqs`, `lambda` and
   `http` subscriptions; `https`, email and SMS are refused rather than faked.
 - One server only: there is no clustering or replication.

@@ -86,10 +86,25 @@ Keys and the first admin password are created on first start by `auth/ServerSecr
   (including child processes) and publishes an `InstanceCpuSampledEvent`.
 - `LocalProcessRuntime.exec` reads stdout and stderr on their own threads while the command runs, so
   output larger than the pipe buffer cannot block it; each stream keeps at most `maxOutputBytes`.
-- `RuntimeFactory` picks where an instance runs. With `minicloud.execution.mode=AUTO` (the default) it uses
-  Docker (`alpine` containers) if `docker info` succeeds, otherwise a local process. `LOCAL`, `DOCKER` and
-  `MOCK` force one choice.
-- Commands sent to an instance go through `CommandSanitizer` first.
+- `RuntimeFactory` picks where a new instance runs. With `minicloud.execution.mode=AUTO` (the default) it
+  uses Docker if the daemon answers (`DockerClient.isAvailable`, cached for 30 s), otherwise a local
+  process; `LOCAL`, `DOCKER` and `MOCK` force one choice. The choice is saved in `runtime_type`, and every
+  later action goes to that runtime (`RuntimeFactory.forInstance`), so a container is never checked as a
+  process because Docker was briefly unreachable.
+- `DockerComputeRuntime` runs an instance as `docker run -d` in `alpine:3.20` with `--memory`/`--cpus` from
+  its `InstanceType`, `--pids-limit` and `no-new-privileges`, and publishes `instance_port` on a free
+  `127.0.0.1` port (`host_port`). Stop is `docker stop` and start is `docker start` of the same container,
+  so its files survive; terminate is `docker rm -f`; Chaos Monkey uses `docker kill` (exit 137, so the
+  health check sees a crash). Status comes from `docker inspect`, CPU from `docker stats`, and `exec` is
+  `docker exec`.
+- `DockerClient` wraps the `docker` CLI: it finds the binary even when it is not on `PATH`, puts the
+  binary's folder on the child's `PATH` (Docker Desktop's credential helper lives there), drains output
+  on separate threads with a size cap, enforces timeouts, and pulls an image once under a per-image lock.
+  On Windows it quotes every argument by the C runtime's rules, because `ProcessBuilder` does not escape
+  double quotes inside an argument and `sh -c 'echo "a b"'` would reach the container split apart.
+- Commands for a local-process instance go through `CommandSanitizer`, which refuses shell operators,
+  because they run on the host. In a container the command runs in the container's own `sh`, so pipes,
+  `&&` and redirects work there, as they would on an EC2 instance.
 - `SecurityGroupController` manages security groups and their rules.
 
 ### Storage / S3 (`storage/`, `aws/`)
@@ -117,6 +132,14 @@ Keys and the first admin password are created on first start by `auth/ServerSecr
 - All process runtimes share `ProcessLambdaRuntime`: it writes the payload to stdin and reads stdout and
   stderr on their own threads while the process runs, so a function with a lot of output cannot fill the
   pipe and hang. A function that runs past its timeout is killed and reported with exit code `124`.
+- `LambdaIsolation` (`minicloud.lambda.isolation`: `AUTO`, `DOCKER`, `PROCESS`) decides whether the same
+  runtimes run in containers. In a container the code's folder is mounted read-only at `/var/task`, the
+  root is read-only with a small `/tmp`, there is no network, all capabilities are dropped, and memory,
+  CPU and process count are limited. Environment variables are passed as `-e NAME` with the value in the
+  docker client's environment, so they never appear on a command line. On a timeout the container is
+  removed by name. The result records which isolation was used.
+- `LambdaExecutionService` retries timeouts once and keeps a circuit breaker per function, so one function
+  that keeps failing does not block the others.
 - The invocation succeeds only if the process exits with code `0`; stdout, stderr, duration and status are
   saved in `lambda_invocation_logs`.
 - `s3_lambda_triggers` links a bucket event (`OBJECT_CREATED`, `OBJECT_DELETED`) to a function. On upload,
@@ -213,6 +236,7 @@ Hibernate runs in `validate` mode, so the entities and the migrations must agree
 | `V4__align_schema_with_entities.sql` | Brings the tables in line with the JPA entities |
 | `V5__encrypted_access_key_secrets.sql` | Stores access-key secrets encrypted for SigV4 checks |
 | `V6__auto_scaling_groups.sql` | Auto Scaling groups, and the group an instance belongs to |
+| `V7__instance_runtime_and_ports.sql` | The runtime that launched each instance, its port and the published host port |
 
 The default database is an H2 file (`minicloud-data/db/`). The `postgres` profile
 (`application-postgres.properties`) switches to PostgreSQL with the same migrations.
