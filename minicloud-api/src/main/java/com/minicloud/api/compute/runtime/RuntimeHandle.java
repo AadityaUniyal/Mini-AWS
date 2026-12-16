@@ -15,6 +15,8 @@ public class RuntimeHandle {
     private UUID instanceId;
     private String containerId;
     private Long pid;
+    /** The host port the instance's {@code port} is reachable on, when it published one. */
+    private Integer hostPort;
     private String runtimeType; // DOCKER, LOCAL, MOCK
     private boolean active;
 }

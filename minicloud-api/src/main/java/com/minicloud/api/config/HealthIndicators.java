@@ -1,5 +1,6 @@
 package com.minicloud.api.config;
 
+import com.minicloud.api.docker.DockerClient;
 import org.springframework.boot.actuate.health.Health;
 import org.springframework.boot.actuate.health.HealthIndicator;
 import org.springframework.stereotype.Component;
@@ -38,17 +39,25 @@ class StorageHealthIndicator implements HealthIndicator {
 @Component("dockerHealth")
 class DockerHealthIndicator implements HealthIndicator {
 
+    private final DockerClient docker;
+
+    DockerHealthIndicator(DockerClient docker) {
+        this.docker = docker;
+    }
+
+    /** UP either way: without Docker, instances and functions run as local processes instead. */
     @Override
     public Health health() {
-        try {
-            Process p = new ProcessBuilder("docker", "info").redirectErrorStream(true).start();
-            boolean finished = p.waitFor(java.util.concurrent.TimeUnit.SECONDS.toMillis(5), java.util.concurrent.TimeUnit.MILLISECONDS);
-            if (finished && p.exitValue() == 0) {
-                return Health.up().withDetail("status", "Docker daemon is running").build();
-            }
-            return Health.up().withDetail("status", "INACTIVE").withDetail("warning", "Docker daemon not responding (Subprocess fallback will be used)").build();
-        } catch (Exception e) {
-            return Health.up().withDetail("status", "INACTIVE").withDetail("warning", "Docker not installed or not accessible (Subprocess fallback will be used)").build();
-        }
+        return docker.serverVersion()
+                .map(version -> Health.up()
+                        .withDetail("status", "Docker daemon is running")
+                        .withDetail("serverVersion", version)
+                        .withDetail("binary", docker.binary())
+                        .build())
+                .orElseGet(() -> Health.up()
+                        .withDetail("status", "INACTIVE")
+                        .withDetail("binary", docker.binary())
+                        .withDetail("warning", "Docker daemon not responding; local processes are used instead")
+                        .build());
     }
 }

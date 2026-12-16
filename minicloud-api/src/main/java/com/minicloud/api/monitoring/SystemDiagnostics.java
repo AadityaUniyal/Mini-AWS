@@ -1,14 +1,15 @@
 package com.minicloud.api.monitoring;
 
+import com.minicloud.api.docker.DockerClient;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
-import java.io.IOException;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 /**
  * SystemDiagnostics — Boot diagnostics checker.
@@ -19,6 +20,11 @@ import java.util.Map;
 public class SystemDiagnostics {
 
     private final Map<String, Boolean> runtimeStatus = Collections.synchronizedMap(new LinkedHashMap<>());
+    private final DockerClient docker;
+
+    public SystemDiagnostics(DockerClient docker) {
+        this.docker = docker;
+    }
 
     @EventListener(ApplicationReadyEvent.class)
     public void runDiagnostics() {
@@ -26,7 +32,7 @@ public class SystemDiagnostics {
         log.info("         MINICLOUD ENVIRONMENT DIAGNOSTICS        ");
         log.info("==================================================");
 
-        checkTool("docker", new String[]{"docker", "info"});
+        runtimeStatus.put("docker", docker.isAvailable());   // finds Docker Desktop even when it is not on PATH
         checkTool("python", new String[]{"python", "--version"});
         checkTool("node", new String[]{"node", "--version"});
         checkTool("java", new String[]{"java", "-version"});
@@ -44,9 +50,15 @@ public class SystemDiagnostics {
 
     private void checkTool(String key, String[] command) {
         try {
-            Process process = Runtime.getRuntime().exec(command);
-            int exitCode = process.waitFor();
-            runtimeStatus.put(key, exitCode == 0 || key.equals("java")); // java -version exits with 0 but outputs to stderr sometimes
+            Process process = new ProcessBuilder(command).redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+            // A tool that hangs must not hold up startup.
+            if (!process.waitFor(10, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                runtimeStatus.put(key, false);
+                return;
+            }
+            runtimeStatus.put(key, process.exitValue() == 0);
         } catch (Exception e) {
             runtimeStatus.put(key, false);
         }

@@ -51,17 +51,23 @@ public class ComputeService {
      * row back, and the FAILED state the code saved was never seen.
      */
     public InstanceResponse launchInstance(UUID userId, String accountId, String name, String typeStr, UUID subnetId, UUID securityGroupId, String command) {
-        return launch(userId, accountId, name, typeStr, subnetId, securityGroupId, command, null);
+        return launchInstance(userId, accountId, name, typeStr, subnetId, securityGroupId, command, null);
+    }
+
+    /** As above, with a port the instance listens on; in Docker it is published on 127.0.0.1. */
+    public InstanceResponse launchInstance(UUID userId, String accountId, String name, String typeStr, UUID subnetId,
+                                           UUID securityGroupId, String command, Integer port) {
+        return launch(userId, accountId, name, typeStr, subnetId, securityGroupId, command, port, null);
     }
 
     /** Launches one instance of an Auto Scaling group, as the group's user and with its settings. */
     public InstanceResponse launchIntoGroup(AutoScalingGroup group, String name) {
         return launch(group.getUserId(), group.getAccountId(), name, group.getInstanceType().name(),
-                group.getSubnetId(), group.getSecurityGroupId(), group.getCommand(), group.getId());
+                group.getSubnetId(), group.getSecurityGroupId(), group.getCommand(), null, group.getId());
     }
 
     private InstanceResponse launch(UUID userId, String accountId, String name, String typeStr, UUID subnetId,
-                                    UUID securityGroupId, String command, UUID autoScalingGroupId) {
+                                    UUID securityGroupId, String command, Integer port, UUID autoScalingGroupId) {
         checkPermission(userId, "ec2:RunInstances", "arn:aws:ec2:*:*:instance/*");
         
         InstanceType type = InstanceType.T2_MICRO;
@@ -73,8 +79,11 @@ public class ComputeService {
             }
         }
 
+        // The runtime is chosen once, here, and recorded: every later action on this instance
+        // goes to the same runtime even if Docker comes or goes in between.
+        ComputeRuntime runtime = runtimeFactory.getComputeRuntime();
         if (command == null || command.isBlank()) {
-            command = DEFAULT_COMMAND;
+            command = "DOCKER".equals(runtime.getRuntimeType()) ? DockerComputeRuntime.IDLE_COMMAND : DEFAULT_COMMAND;
         }
 
         if (subnetId == null) {
@@ -114,8 +123,10 @@ public class ComputeService {
                 .securityGroupId(securityGroupId)
                 .autoScalingGroupId(autoScalingGroupId)
                 .command(command)
-                .cpuCores(1)
-                .ramMb(1024)
+                .runtimeType(runtime.getRuntimeType())
+                .port(port)
+                .cpuCores(type.getVcpus())
+                .ramMb(type.getMemoryMb())
                 .diskGb(10)
                 .createdAt(LocalDateTime.now())
                 .build();
@@ -125,22 +136,10 @@ public class ComputeService {
 
         // Launch in compute runtime
         try {
-            ComputeRuntime runtime = runtimeFactory.getComputeRuntime();
-            LaunchSpec spec = LaunchSpec.builder()
-                    .instanceId(saved.getId())
-                    .instanceName(saved.getName())
-                    .accountId(accountId)
-                    .userId(userId)
-                    .instanceType(type.name())
-                    .cpuCores(1)
-                    .ramMb(1024)
-                    .diskGb(10)
-                    .command(command)
-                    .build();
-
-            RuntimeHandle handle = runtime.launch(spec);
+            RuntimeHandle handle = runtime.launch(specOf(saved, null));
             saved.setPid(handle.getPid());
             saved.setContainerId(handle.getContainerId());
+            saved.setHostPort(handle.getHostPort());
             saved.setState(InstanceState.RUNNING);
             saved.setLaunchedAt(LocalDateTime.now());
             saved = instanceRepository.save(saved);
@@ -176,10 +175,11 @@ public class ComputeService {
         }
         claim(instance, InstanceState.TERMINATED);
         try {
-            runtimeFactory.getComputeRuntime().terminate(handleOf(instance));
+            runtimeFactory.forInstance(instance).terminate(RuntimeFactory.handleOf(instance));
         } finally {
             Instance terminated = reload(instanceId);
             terminated.setPid(null);
+            terminated.setHostPort(null);
             instance = instanceRepository.save(terminated);
         }
         eventPublisher.publishEvent(new InstanceTerminatedEvent(this, instance));
@@ -193,17 +193,12 @@ public class ComputeService {
         }
         claim(instance, InstanceState.PENDING);
 
-        LaunchSpec spec = LaunchSpec.builder()
-                .instanceId(instance.getId())
-                .instanceName(instance.getName())
-                .accountId(instance.getAccountId())
-                .userId(instance.getUserId())
-                .instanceType(instance.getType().name())
-                .command(instance.getCommand())
-                .build();
+        // A stopped container is started again, keeping its filesystem, as an EBS-backed EC2
+        // instance keeps its disk across a stop and start.
+        LaunchSpec spec = specOf(instance, instance.getContainerId());
         RuntimeHandle handle;
         try {
-            handle = runtimeFactory.getComputeRuntime().launch(spec);
+            handle = runtimeFactory.forInstance(instance).launch(spec);
         } catch (RuntimeException e) {
             Instance failed = reload(instanceId);
             failed.setState(InstanceState.FAILED);
@@ -217,6 +212,7 @@ public class ComputeService {
         started.setLaunchedAt(LocalDateTime.now());
         started.setPid(handle.getPid());
         started.setContainerId(handle.getContainerId());
+        started.setHostPort(handle.getHostPort());
         Instance saved = instanceRepository.save(started);
 
         eventPublisher.publishEvent(new InstanceStartedEvent(this, saved));
@@ -231,7 +227,7 @@ public class ComputeService {
         }
         claim(instance, InstanceState.STOPPING);
         try {
-            runtimeFactory.getComputeRuntime().stop(handleOf(instance));
+            runtimeFactory.forInstance(instance).stop(RuntimeFactory.handleOf(instance));
         } catch (RuntimeException e) {
             Instance failed = reload(instanceId);
             failed.setState(InstanceState.FAILED);    // the process may still run: say so
@@ -242,6 +238,7 @@ public class ComputeService {
         Instance stopped = reload(instanceId);
         stopped.setState(InstanceState.STOPPED);
         stopped.setPid(null);
+        stopped.setHostPort(null);                   // Docker picks a new one on the next start
         Instance saved = instanceRepository.save(stopped);
 
         eventPublisher.publishEvent(new InstanceStoppedEvent(this, saved));
@@ -282,11 +279,20 @@ public class ComputeService {
                 .orElseThrow(() -> new ResourceNotFoundException("Instance not found: " + instanceId));
     }
 
-    private static RuntimeHandle handleOf(Instance instance) {
-        return RuntimeHandle.builder()
+    /** What the runtime needs to run {@code instance}, sized by its instance type. */
+    private static LaunchSpec specOf(Instance instance, String existingContainerId) {
+        return LaunchSpec.builder()
                 .instanceId(instance.getId())
-                .containerId(instance.getContainerId())
-                .pid(instance.getPid())
+                .instanceName(instance.getName())
+                .accountId(instance.getAccountId())
+                .userId(instance.getUserId())
+                .instanceType(instance.getType().name())
+                .cpuCores(instance.getType().getVcpus())
+                .ramMb(instance.getType().getMemoryMb())
+                .diskGb(instance.getDiskGb())
+                .command(instance.getCommand())
+                .existingContainerId(existingContainerId)
+                .port(instance.getPort())
                 .build();
     }
 
@@ -304,12 +310,8 @@ public class ComputeService {
             throw new IllegalStateException("Cannot execute command on non-running instance (state=" + instance.getState() + ")");
         }
 
-        ComputeRuntime runtime = runtimeFactory.getComputeRuntime();
-        RuntimeHandle handle = RuntimeHandle.builder()
-                .instanceId(instance.getId())
-                .containerId(instance.getContainerId())
-                .pid(instance.getPid())
-                .build();
+        ComputeRuntime runtime = runtimeFactory.forInstance(instance);
+        RuntimeHandle handle = RuntimeFactory.handleOf(instance);
 
         CommandSpec spec = CommandSpec.builder()
                 .command(request.getCommand())
@@ -385,6 +387,10 @@ public class ComputeService {
                 .launchedAt(instance.getLaunchedAt() != null ? instance.getLaunchedAt().format(FMT) : "")
                 .securityGroupId(instance.getSecurityGroupId() != null ? instance.getSecurityGroupId().toString() : null)
                 .securityGroupName(sgName)
+                .runtimeType(instance.getRuntimeType())
+                .containerId(instance.getContainerId())
+                .port(instance.getPort())
+                .hostPort(instance.getHostPort())
                 .build();
     }
 

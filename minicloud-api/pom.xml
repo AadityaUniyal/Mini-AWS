@@ -202,6 +202,10 @@
                     <systemPropertyVariables>
                         <!-- Generated test keys and passwords go to target/, not the real data folder -->
                         <minicloud.secrets.dir>${project.build.directory}/test-secrets</minicloud.secrets.dir>
+                        <!-- Tests run instances and functions as local processes unless a test asks for
+                             Docker (the Docker tests set these with @TestPropertySource, which wins) -->
+                        <minicloud.execution.mode>LOCAL</minicloud.execution.mode>
+                        <minicloud.lambda.isolation>PROCESS</minicloud.lambda.isolation>
                     </systemPropertyVariables>
                 </configuration>
             </plugin>

@@ -25,4 +25,10 @@ public class InstanceResponse {
     private String publicIp;
     private String securityGroupId;
     private String securityGroupName;
+    /** DOCKER, LOCAL or MOCK. */
+    private String runtimeType;
+    private String containerId;
+    private Integer port;
+    /** Reach the instance's port at 127.0.0.1:hostPort. */
+    private Integer hostPort;
 }

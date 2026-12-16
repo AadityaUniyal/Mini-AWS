@@ -2,6 +2,7 @@ package com.minicloud.api.compute;
 
 import com.minicloud.api.compute.event.InstanceFailedEvent;
 import com.minicloud.api.compute.event.InstanceCpuSampledEvent;
+import com.minicloud.api.compute.runtime.ComputeRuntime;
 import com.minicloud.api.compute.runtime.RuntimeFactory;
 import com.minicloud.api.compute.runtime.RuntimeHandle;
 import com.minicloud.api.compute.runtime.RuntimeStatus;
@@ -75,13 +76,13 @@ public class InstanceHealthMonitor {
         if (instance.getState() != InstanceState.RUNNING) {
             return Optional.empty();
         }
-        RuntimeStatus status = runtimeFactory.getComputeRuntime().status(RuntimeHandle.builder()
-                .instanceId(instance.getId())
-                .pid(instance.getPid())
-                .containerId(instance.getContainerId())
-                .build());
+        ComputeRuntime runtime = runtimeFactory.forInstance(instance);
+        RuntimeHandle handle = RuntimeFactory.handleOf(instance);
+        RuntimeStatus status = runtime.status(handle);
         if (status.isRunning()) {
-            cpuSampler.sample(instance).ifPresent(cpu -> {
+            // A process is sampled from its CPU time; a container through docker stats.
+            Optional<Double> sample = instance.getPid() != null ? cpuSampler.sample(instance) : runtime.cpuPercent(handle);
+            sample.ifPresent(cpu -> {
                 instanceRepository.recordUsage(instance.getId(), cpu, LocalDateTime.now());
                 eventPublisher.publishEvent(new InstanceCpuSampledEvent(instance.getId(), instance.getAccountId(), cpu));
             });

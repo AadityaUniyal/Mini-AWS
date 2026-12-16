@@ -51,6 +51,18 @@ public class Instance {
     @Column(name = "container_id")
     private String containerId;
 
+    /** DOCKER, LOCAL or MOCK: the runtime that launched this instance and handles it from then on. */
+    @Column(name = "runtime_type", length = 16)
+    private String runtimeType;
+
+    /** The port the instance listens on, published on the host when it runs in Docker. */
+    @Column(name = "instance_port")
+    private Integer port;
+
+    /** The host port that reaches {@link #port} (127.0.0.1 only), or null. */
+    @Column(name = "host_port")
+    private Integer hostPort;
+
     @Builder.Default
     private int cpuCores = 1;
     @Builder.Default

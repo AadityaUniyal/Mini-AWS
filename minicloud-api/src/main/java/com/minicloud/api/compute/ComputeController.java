@@ -66,7 +66,7 @@ public class ComputeController {
         CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
             try {
                 taskService.updateProgress(task.getId(), 20, "RUNNING", null);
-                computeService.launchInstance(effectiveUserId, effectiveAccountId, name, type, subnetId, securityGroupId, command);
+                computeService.launchInstance(effectiveUserId, effectiveAccountId, name, type, subnetId, securityGroupId, command, request.getPort());
                 taskService.updateProgress(task.getId(), 100, "COMPLETED", null);
             } catch (Exception e) {
                 log.error("Asynchronous instance launch failed", e);

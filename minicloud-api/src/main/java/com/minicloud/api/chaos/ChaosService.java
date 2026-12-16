@@ -5,7 +5,6 @@ import com.minicloud.api.auth.SecurityUtils;
 import com.minicloud.api.auth.UserPrincipal;
 import com.minicloud.api.compute.InstanceHealthMonitor;
 import com.minicloud.api.compute.runtime.RuntimeFactory;
-import com.minicloud.api.compute.runtime.RuntimeHandle;
 import com.minicloud.api.domain.*;
 import com.minicloud.api.monitoring.AutoScalingService;
 import com.minicloud.api.service.TaskService;
@@ -16,7 +15,6 @@ import org.springframework.stereotype.Service;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.*;
-import java.util.concurrent.TimeUnit;
 
 /**
  * Chaos Monkey: crash one random running instance, then show what heals it.
@@ -148,21 +146,11 @@ public class ChaosService {
         }
     }
 
-    /** Kills the instance's process tree (or container) and waits for it to be gone. */
+    /**
+     * Kills the instance the way a crash would: its process tree, or {@code docker kill} for a
+     * container, which leaves the stopped container behind with exit status 137.
+     */
     private void crash(Instance victim) {
-        if (victim.getPid() == null) {
-            runtimeFactory.getComputeRuntime().terminate(RuntimeHandle.builder()
-                    .instanceId(victim.getId()).containerId(victim.getContainerId()).build());
-            return;
-        }
-        ProcessHandle.of(victim.getPid()).ifPresent(process -> {
-            process.descendants().forEach(ProcessHandle::destroyForcibly);
-            process.destroyForcibly();
-            try {
-                process.onExit().get(5, TimeUnit.SECONDS);
-            } catch (Exception e) {
-                log.warn("Process {} of instance {} did not exit within 5 seconds", victim.getPid(), victim.getId());
-            }
-        });
+        runtimeFactory.forInstance(victim).kill(RuntimeFactory.handleOf(victim));
     }
 }

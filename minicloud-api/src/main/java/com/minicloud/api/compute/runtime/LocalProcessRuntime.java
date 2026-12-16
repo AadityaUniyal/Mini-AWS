@@ -41,6 +41,7 @@ public class LocalProcessRuntime implements ComputeRuntime {
             return RuntimeHandle.builder()
                     .instanceId(spec.getInstanceId())
                     .pid(pid)
+                    .hostPort(spec.getPort())             // a local process listens on the host itself
                     .runtimeType("LOCAL")
                     .active(true)
                     .build();
@@ -82,6 +83,26 @@ public class LocalProcessRuntime implements ComputeRuntime {
             p.descendants().forEach(ProcessHandle::destroyForcibly);
             p.destroyForcibly();
         }
+    }
+
+    /**
+     * Kills the process tree without forgetting the process, so the health check finds it
+     * exited with a failure status, as it would after a real crash.
+     */
+    @Override
+    public void kill(RuntimeHandle handle) {
+        if (handle.getPid() == null) {
+            return;
+        }
+        ProcessHandle.of(handle.getPid()).ifPresent(process -> {
+            process.descendants().forEach(ProcessHandle::destroyForcibly);
+            process.destroyForcibly();
+            try {
+                process.onExit().get(5, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                log.warn("Process {} of instance {} did not exit within 5 seconds", handle.getPid(), handle.getInstanceId());
+            }
+        });
     }
 
     @Override
